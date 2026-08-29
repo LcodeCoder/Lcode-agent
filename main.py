@@ -29,12 +29,14 @@ from textual.message import Message
 from textual.reactive import reactive
 from textual.timer import Timer
 from textual.widget import Widget
-from textual.widgets import Button, Collapsible, Footer, Input, Label, Static
+from textual.widgets import Button, Collapsible, Footer, Input, Label, OptionList, Static
+from textual.widgets.option_list import Option
 from textual.worker import get_current_worker
 
 from ai.compress import prepare_context
 from ai.openai_protocol import ask_stream, fetch_model_limits
 from ai.store import Store
+from ai.tools import execute_tool_async, openai_tools, tool_result_summary, tool_title
 
 # config.json 的路径:与 main.py 同目录
 CONFIG_PATH = Path(__file__).parent / "config.json"
@@ -63,6 +65,93 @@ def _est_tokens(text: str) -> int:
         else:
             other += 1
     return cjk + (other + 3) // 4
+
+
+def fmt_tok(n: int) -> str:
+    """上千用 k,上百万用 m。"""
+    n = max(0, int(n))
+    if n >= 1_000_000:
+        text = f"{n / 1_000_000:.1f}m"
+        return text.replace(".0m", "m")
+    if n >= 1000:
+        text = f"{n / 1000:.1f}k"
+        return text.replace(".0k", "k")
+    return str(n)
+
+
+def _value_tokens(value: object) -> int:
+    if value is None:
+        return 0
+    if isinstance(value, str):
+        return _est_tokens(value)
+    if isinstance(value, (dict, list)):
+        try:
+            return _est_tokens(json.dumps(value, ensure_ascii=False))
+        except (TypeError, ValueError):
+            return _est_tokens(str(value))
+    return _est_tokens(str(value))
+
+
+def _messages_tokens(msgs: list) -> int:
+    total = 0
+    for msg in msgs:
+        if not isinstance(msg, dict):
+            continue
+        total += _value_tokens(msg.get("content"))
+        total += _value_tokens(msg.get("tool_calls"))
+    return total
+
+
+_TOOLS_TOKENS_CACHE = -1
+
+
+def _tools_tokens() -> int:
+    global _TOOLS_TOKENS_CACHE
+    if _TOOLS_TOKENS_CACHE < 0:
+        _TOOLS_TOKENS_CACHE = _est_tokens(json.dumps(openai_tools(), ensure_ascii=False))
+    return _TOOLS_TOKENS_CACHE
+
+
+def _system_prompt() -> str:
+    cwd = str(Path.cwd())
+    return (
+        "You are Lcode, a coding agent in the user's project. "
+        f"Workspace: {cwd}. Use tools to read and edit files; "
+        "do not guess file contents. Prefer search_replace for edits. "
+        "Use grep and list_dir to explore. Run commands with "
+        "run_terminal_command."
+    )
+
+
+def _rel_time(ts: int) -> str:
+    delta = max(0, int(time.time()) - int(ts or 0))
+    if delta < 60:
+        return "刚刚"
+    if delta < 3600:
+        return f"{delta // 60}分钟前"
+    if delta < 86400:
+        return f"{delta // 3600}小时前"
+    if delta < 86400 * 7:
+        return f"{delta // 86400}天前"
+    return time.strftime("%m-%d", time.localtime(ts))
+
+
+def _session_prompt(row: dict, current_id: str) -> Text:
+    line = Text()
+    current = row.get("id") == current_id
+    if current:
+        line.append("当前  ", style="bold yellow")
+    else:
+        line.append("窗口  ", style="dim")
+    title = " ".join(str(row.get("title") or "").split()) or "无标题"
+    if len(title) > 36:
+        title = title[:35] + "…"
+    line.append(title, style="bold" if current else "")
+    n = int(row.get("n") or 0)
+    if n:
+        line.append(f"  {n}条", style="dim")
+    line.append(f"  {str(row.get('id') or '')[:8]}  {_rel_time(int(row.get('updated_at') or 0))}", style="dim")
+    return line
 
 
 # ---------- 欢迎横幅 ----------
@@ -329,6 +418,49 @@ class AgentTurn(Widget):
         margin: 0;
         padding: 0;
     }
+    AgentTurn #tool-log {
+        width: 1fr;
+        height: auto;
+        background: ansi_default;
+        margin: 0 0 1 0;
+    }
+    AgentTurn #tool-log Collapsible {
+        width: 1fr;
+        height: auto;
+        background: ansi_default;
+        border: none;
+        padding: 0;
+        margin: 0 0 1 0;
+    }
+    AgentTurn #tool-log Collapsible:ansi {
+        background: ansi_default;
+        border: none;
+    }
+    AgentTurn #tool-log Collapsible.-collapsed > Contents {
+        display: none;
+    }
+    AgentTurn #tool-log CollapsibleTitle {
+        width: auto;
+        height: 1;
+        background: ansi_default;
+        padding: 0 1 0 0;
+        color: cyan;
+        text-style: bold;
+    }
+    AgentTurn #tool-log CollapsibleTitle:hover,
+    AgentTurn #tool-log CollapsibleTitle:focus {
+        background: ansi_default;
+        color: #7ee0ff;
+        text-style: bold;
+    }
+    AgentTurn #tool-log .tool-body {
+        width: 1fr;
+        height: auto;
+        background: ansi_default;
+        text-wrap: wrap;
+        padding: 0 0 0 2;
+        margin: 0 0 1 0;
+    }
     """
 
     def compose(self) -> ComposeResult:
@@ -342,6 +474,7 @@ class AgentTurn(Widget):
             expanded_symbol="▼",
             id="thinking",
         )
+        yield Vertical(id="tool-log")
         yield Static(id="answer")
 
     def on_mount(self) -> None:
@@ -356,7 +489,7 @@ class AgentTurn(Widget):
         if not box.display:
             return
         # 标题只统计思考本身,不要把正文 token 算进来
-        box.title = f"思考  {elapsed:.1f}s" + (f"  {tokens}" if tokens else "")
+        box.title = f"思考  {elapsed:.1f}s" + (f"  {fmt_tok(tokens)}" if tokens else "")
 
     def _flush_thinking(self) -> None:
         self.query_one("#thinking-body", Static).update(
@@ -446,6 +579,94 @@ class AgentTurn(Widget):
         body.append("(已打断)", style="dim")
         self._answer_cache = answer + "\n(已打断)"
         ans.update(body)
+
+    async def begin_tool(self, title: str) -> "ToolCall":
+        self.query_one("#wait").display = False
+        self.query_one("#who").display = True
+        widget = ToolCall(title)
+        await self.query_one("#tool-log", Vertical).mount(widget)
+        return widget
+
+
+_DEL_STYLE = "bold #ff6a6a"
+_ADD_STYLE = "bold #3ecf8e"
+
+
+def paint_tool_body(raw: str) -> Text:
+    """工具正文:改文件的 +/- 行上色,其余变淡。"""
+    body = Text(no_wrap=False, overflow="fold")
+    lines = (raw or "").splitlines()
+    total = len(lines)
+    if total > 400:
+        lines = lines[:400]
+        lines.append(f"…(截断,共 {total} 行)")
+    for i, line in enumerate(lines):
+        if i:
+            body.append("\n")
+        mark = line[:1] if line else ""
+        if mark == "-" and not line.startswith("---"):
+            body.append(line, style=_DEL_STYLE)
+        elif mark == "+" and not line.startswith("+++"):
+            body.append(line, style=_ADD_STYLE)
+        else:
+            body.append(line, style="dim")
+    return body if raw else Text("运行中…", style="dim")
+
+
+class ToolCall(Widget):
+    """一次工具调用:默认折叠,改文件时展开并高亮增删行。"""
+
+    DEFAULT_CSS = """
+    ToolCall {
+        width: 1fr;
+        height: auto;
+        layout: vertical;
+        background: ansi_default;
+        margin: 0;
+    }
+    """
+
+    def __init__(self, title: str, **kwargs) -> None:
+        super().__init__(**kwargs)
+        self._base_title = title
+        self._raw = ""
+        self._kind = ""
+
+    def compose(self) -> ComposeResult:
+        yield Collapsible(
+            Static(classes="tool-body"),
+            title=f"{self._base_title}  运行中…",
+            collapsed=True,
+            collapsed_symbol="▶",
+            expanded_symbol="▼",
+            classes="tool-box",
+        )
+
+    def _box(self) -> Collapsible:
+        return self.query_one(".tool-box", Collapsible)
+
+    def _flush(self) -> None:
+        self.query_one(".tool-body", Static).update(paint_tool_body(self._raw))
+
+    def on_collapsible_expanded(self, event: Collapsible.Expanded) -> None:
+        event.stop()
+        if self._raw:
+            self._flush()
+
+    def finish(self, name: str, result: str) -> None:
+        self._kind = name
+        self._raw = result or ""
+        summary = tool_result_summary(name, self._raw)
+        box = self._box()
+        box.title = f"{self._base_title}  {summary}".rstrip() if summary else self._base_title
+        expand = False
+        if name == "search_replace" and self._raw.startswith("已替换"):
+            expand = True
+        elif self._raw.startswith("工具失败") or self._raw.startswith("找不到"):
+            expand = True
+        box.collapsed = not expand
+        if expand:
+            self._flush()
 
 
 class QueueItem(Horizontal):
@@ -613,6 +834,217 @@ class QueueList(Vertical):
             self.move_child(item, before=others[0])
 
 
+SLASH_COMMANDS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
+    ("/new", "新开一扇对话窗口，当前会话先收进栈里", ("/clear",)),
+    ("/changewin", "打开窗口列表选择会话，也可跟 id", ("/win", "/change-win")),
+    ("/zip", "手动压缩上下文，可加保留提示", ("/compact",)),
+)
+
+
+def _slash_matches(typed: str) -> list[tuple[str, str]]:
+    raw = typed.strip()
+    if not raw.startswith("/"):
+        return []
+    head = raw.split(None, 1)[0].lower()
+    if " " in raw.strip():
+        return []
+    out: list[tuple[str, str]] = []
+    for cmd, help_text, aliases in SLASH_COMMANDS:
+        keys = (cmd,) + aliases
+        if head == "/" or any(key.startswith(head) for key in keys):
+            alias = f"  别名 {' '.join(aliases)}" if aliases else ""
+            out.append((cmd, help_text + alias))
+    return out
+
+
+class CommandHints(Vertical):
+    """输入 / 时出现的命令补全,带每条命令的作用。"""
+
+    DEFAULT_CSS = """
+    CommandHints {
+        width: 1fr;
+        height: auto;
+        background: ansi_default;
+        display: none;
+        padding: 0 1 1 1;
+    }
+    CommandHints Static {
+        width: 1fr;
+        height: 1;
+        background: ansi_default;
+        text-wrap: nowrap;
+        overflow: hidden;
+    }
+    """
+
+    def __init__(self, **kwargs) -> None:
+        super().__init__(**kwargs)
+        self._items: list[tuple[str, str]] = []
+        self._index = 0
+
+    def hide(self) -> None:
+        self._items = []
+        self._index = 0
+        self.display = False
+        self.remove_children()
+
+    def set_items(self, items: list[tuple[str, str]]) -> None:
+        if not items:
+            self.hide()
+            return
+        if self._items != items:
+            self._index = 0
+        self._items = items
+        if self._index >= len(items):
+            self._index = 0
+        self.display = True
+        self._render_rows()
+
+    def move(self, delta: int) -> None:
+        if not self._items:
+            return
+        self._index = (self._index + delta) % len(self._items)
+        self._render_rows()
+
+    def current_cmd(self) -> str:
+        if not self._items:
+            return ""
+        return self._items[self._index][0]
+
+    def _render_rows(self) -> None:
+        self.remove_children()
+        for i, (cmd, help_text) in enumerate(self._items):
+            line = Text()
+            if i == self._index:
+                line.append("› ", style="bold yellow")
+                line.append(f"{cmd:<12}", style="bold yellow")
+            else:
+                line.append("  ")
+                line.append(f"{cmd:<12}", style="bold cyan")
+            line.append(help_text, style="dim")
+            self.mount(Static(line))
+
+
+class SessionPicker(Vertical):
+    """ /changewin 弹出的窗口列表,选一扇再切。"""
+
+    class Picked(Message):
+        def __init__(self, session_id: str) -> None:
+            super().__init__()
+            self.session_id = session_id
+
+    DEFAULT_CSS = """
+    SessionPicker {
+        width: 1fr;
+        height: auto;
+        max-height: 14;
+        background: ansi_default;
+        display: none;
+        padding: 0 1 1 1;
+        overflow-x: hidden;
+        overflow-y: auto;
+    }
+    SessionPicker #win-head {
+        width: 1fr;
+        height: 1;
+        background: ansi_default;
+        color: grey;
+        text-wrap: nowrap;
+        overflow: hidden;
+        margin-bottom: 0;
+    }
+    SessionPicker OptionList {
+        width: 1fr;
+        height: auto;
+        max-height: 12;
+        background: ansi_default;
+        color: grey;
+        border: none;
+        padding: 0;
+        overflow-x: hidden;
+    }
+    SessionPicker OptionList:focus {
+        background: ansi_default;
+        background-tint: ansi_default;
+        border: none;
+    }
+    SessionPicker OptionList > .option-list--option-highlighted {
+        color: #f5d90a;
+        background: ansi_default;
+        text-style: bold;
+    }
+    SessionPicker OptionList:focus > .option-list--option-highlighted {
+        color: #f5d90a;
+        background: ansi_default;
+        text-style: bold;
+    }
+    SessionPicker OptionList > .option-list--option-hover {
+        background: ansi_default;
+        color: #fff6b0;
+    }
+    """
+
+    def compose(self) -> ComposeResult:
+        yield Static("选择窗口    ↑↓ 移动  回车打开  Esc取消", id="win-head")
+        yield OptionList(id="win-list", compact=True)
+
+    def set_sessions(
+        self,
+        rows: list[dict],
+        current_id: str,
+        preferred_id: str = "",
+    ) -> None:
+        listing = self.query_one("#win-list", OptionList)
+        options: list[Option] = []
+        ids: list[str] = []
+        for row in rows:
+            sid = str(row.get("id") or "")
+            if not sid:
+                continue
+            options.append(Option(_session_prompt(row, current_id), id=sid))
+            ids.append(sid)
+        highlight = 0
+        if preferred_id and preferred_id in ids:
+            highlight = ids.index(preferred_id)
+        else:
+            for i, sid in enumerate(ids):
+                if sid != current_id:
+                    highlight = i
+                    break
+        if options:
+            listing.set_options(options)
+            listing.highlighted = highlight
+        else:
+            listing.clear_options()
+        self.display = True
+
+    def hide(self) -> None:
+        self.display = False
+        try:
+            self.query_one("#win-list", OptionList).clear_options()
+        except Exception:
+            pass
+
+    def confirm(self) -> None:
+        try:
+            self.query_one("#win-list", OptionList).action_select()
+        except Exception:
+            pass
+
+    def move(self, delta: int) -> None:
+        listing = self.query_one("#win-list", OptionList)
+        if delta > 0:
+            listing.action_cursor_down()
+        elif delta < 0:
+            listing.action_cursor_up()
+
+    def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
+        event.stop()
+        sid = event.option_id or (event.option.id if event.option else "")
+        if sid:
+            self.post_message(self.Picked(sid))
+
+
 class AgentFooter(Footer):
     """底部栏:左边模型名和 token,右边仍是快捷键 / palette。"""
 
@@ -640,6 +1072,10 @@ class AgentApp(App):
     BINDINGS = [
         Binding("escape", "interrupt", "打断", show=False, priority=True),
         Binding("ctrl+c", "interrupt_or_quit", "打断", show=False, priority=True),
+        Binding("tab", "slash_complete", show=False, priority=True),
+        Binding("down", "slash_next", show=False, priority=True),
+        Binding("up", "slash_prev", show=False, priority=True),
+        Binding("enter", "confirm_overlay", show=False, priority=True),
     ]
 
     # 内联样式表。Textual 用 CSS 描述布局和外观。
@@ -730,6 +1166,14 @@ class AgentApp(App):
         overflow-x: hidden;
         overflow-y: hidden;
     }
+    SessionPicker {
+        width: 1fr;
+        height: auto;
+        max-height: 14;
+        background: ansi_default;
+        display: none;
+        padding: 0 1 1 1;
+    }
     """
 
     def __init__(self, *args, **kwargs) -> None:
@@ -754,6 +1198,7 @@ class AgentApp(App):
         self._busy = False
         self._hold_queue = False
         self._pending_prompt: str | None = None
+        self._session_stack: list[str] = []
 
     # compose() 返回界面上所有部件,从上到下、按 yield 顺序排列。
     # 部件可以带 id(如 id="output"),之后用 query_one("#output") 精准拿到它。
@@ -761,6 +1206,8 @@ class AgentApp(App):
         yield ChatLog(id="output")                                # 欢迎横幅在对话流里,往下滚就看不见
         with Vertical(id="composer"):
             yield QueueList(id="queue")
+            yield CommandHints(id="slash-hints")
+            yield SessionPicker(id="win-picker")
             yield Input(placeholder="Ask the Lcode something, then Enter, bro.", id="prompt")
         yield AgentFooter()                                       # 底部:模型 + token,右边 palette
 
@@ -810,11 +1257,78 @@ class AgentApp(App):
         if not prompt:                        # 空输入直接忽略
             return
         event.input.value = ""                # 清空输入框,准备下一次输入
+        self._hide_slash_hints()
+        self._hide_picker()
+        if prompt.startswith("/"):
+            self._slash(prompt)
+            return
         if self._is_generating():
             self._enqueue(prompt)
             return
         self._current_prompt = prompt
         self._begin_turn(prompt)
+
+    @work
+    async def _slash(self, raw: str) -> None:
+        parts = raw.strip().split(None, 1)
+        cmd = parts[0].lower()
+        arg = parts[1] if len(parts) > 1 else ""
+        if cmd in ("/new", "/clear"):
+            if self._is_generating():
+                self.action_interrupt()
+            self._session_stack.append(self._session_id)
+            self._session_id = self._store.create_session()
+            await self._reload_session_view()
+            await self._note("新窗口已打开。/changewin 可选择历史窗口。")
+            return
+        if cmd in ("/changewin", "/change-win", "/win"):
+            if arg.strip():
+                target, err = self._resolve_session_id(arg.strip())
+                if not target:
+                    await self._note(err or "找不到窗口。")
+                    return
+                await self._switch_window(target)
+                return
+            rows = self._store.list_sessions_for_project()
+            if not rows:
+                await self._note("没有可切换的历史窗口。")
+                return
+            self._show_session_picker(rows)
+            return
+        if cmd in ("/zip", "/compact"):
+            await self._note("正在压缩上下文…")
+            await prepare_context(self._store, self._session_id, force=True, hint=arg)
+            used = self._occupancy_tokens()
+            await self._note(f"压缩完成，当前带上约 {fmt_tok(used)} token。")
+            self._refresh_footer_meta()
+            return
+        await self._note("未知命令。可用: /new  /changewin  /zip")
+
+    async def _note(self, text: str) -> None:
+        chat = self.query_one(ChatLog)
+        await chat.mount(Static(Text(text, style="dim")))
+        self._stick_bottom()
+
+    async def _reload_session_view(self) -> None:
+        chat = self.query_one(ChatLog)
+        for child in list(chat.children):
+            if getattr(child, "id", None) == "hero":
+                continue
+            await child.remove()
+        for msg in self._store.list_messages(self._session_id):
+            if msg.role == "user":
+                await chat.mount(UserTurn(msg.content))
+            elif msg.role == "assistant":
+                turn = AgentTurn()
+                await chat.mount(turn)
+                turn.show_stream(
+                    msg.thinking,
+                    msg.content,
+                    elapsed=0.0,
+                    out_tokens=_est_tokens(msg.thinking),
+                )
+                turn._thinking_cache = msg.thinking
+        self._stick_bottom()
 
     def _enqueue(self, text: str) -> None:
         self._ticket_seq += 1
@@ -862,8 +1376,169 @@ class AgentApp(App):
             )
         )
 
+    def _slash_menu(self) -> CommandHints:
+        return self.query_one("#slash-hints", CommandHints)
+
+    def _slash_open(self) -> bool:
+        try:
+            return bool(self._slash_menu().display)
+        except Exception:
+            return False
+
+    def _hide_slash_hints(self) -> None:
+        try:
+            self._slash_menu().hide()
+        except Exception:
+            pass
+
+    def _refresh_slash_hints(self, typed: str) -> None:
+        try:
+            self._slash_menu().set_items(_slash_matches(typed))
+        except Exception:
+            pass
+
+    def _picker(self) -> SessionPicker:
+        return self.query_one("#win-picker", SessionPicker)
+
+    def _picker_open(self) -> bool:
+        try:
+            return bool(self._picker().display)
+        except Exception:
+            return False
+
+    def _hide_picker(self, *, focus_input: bool = False) -> None:
+        try:
+            self._picker().hide()
+        except Exception:
+            pass
+        if focus_input:
+            try:
+                self.query_one("#prompt", Input).focus()
+            except Exception:
+                pass
+
+    def _show_session_picker(self, rows: list[dict]) -> None:
+        self._hide_slash_hints()
+        preferred = self._session_stack[-1] if self._session_stack else ""
+        picker = self._picker()
+        picker.set_sessions(rows, self._session_id, preferred)
+        try:
+            self.set_focus(picker.query_one("#win-list", OptionList))
+        except Exception:
+            pass
+
+    def _resolve_session_id(self, raw: str) -> tuple[str, str]:
+        text = (raw or "").strip()
+        if not text:
+            return "", "没有可切换的历史窗口。"
+        rows = self._store.list_sessions_for_project()
+        for row in rows:
+            if row["id"] == text:
+                return row["id"], ""
+        prefix = [row for row in rows if row["id"].startswith(text)]
+        if len(prefix) == 1:
+            return prefix[0]["id"], ""
+        if len(prefix) > 1:
+            return "", f"有 {len(prefix)} 个窗口 id 以 {text} 开头，请写完整一点。"
+        titled = [
+            row
+            for row in rows
+            if text.lower() in str(row.get("title") or "").lower()
+        ]
+        if len(titled) == 1:
+            return titled[0]["id"], ""
+        if len(titled) > 1:
+            return "", f"有 {len(titled)} 个窗口标题包含「{text}」，请用 id。"
+        return "", f"找不到窗口: {text}"
+
+    async def _switch_window(self, target: str) -> None:
+        self._hide_picker()
+        if target == self._session_id:
+            await self._note("已在这个窗口。")
+            try:
+                self.query_one("#prompt", Input).focus()
+            except Exception:
+                pass
+            return
+        if self._is_generating():
+            self.action_interrupt()
+        self._session_stack.append(self._session_id)
+        try:
+            self._store.switch_session(target)
+        except Exception as exc:
+            await self._note(f"切换失败: {exc}")
+            return
+        self._session_id = target
+        await self._reload_session_view()
+        title = ""
+        for row in self._store.list_sessions_for_project():
+            if row["id"] == target:
+                title = row["title"]
+                break
+        await self._note(f"已切到窗口 {target[:8]} {title}".rstrip())
+        self._refresh_footer_meta()
+        try:
+            self.query_one("#prompt", Input).focus()
+        except Exception:
+            pass
+
+    def on_session_picker_picked(self, event: SessionPicker.Picked) -> None:
+        event.stop()
+        self._hide_picker()
+        self.run_worker(self._switch_window(event.session_id))
+
+    def on_input_changed(self, event: Input.Changed) -> None:
+        if event.input.id != "prompt":
+            return
+        if self._picker_open() and event.value.strip():
+            self._hide_picker()
+        self._refresh_slash_hints(event.value)
+
+    def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
+        if action == "confirm_overlay":
+            return self._picker_open()
+        return True
+
+    def action_confirm_overlay(self) -> None:
+        if self._picker_open():
+            self._picker().confirm()
+
+    def action_slash_complete(self) -> None:
+        if self._picker_open():
+            self._picker().confirm()
+            return
+        if not self._slash_open():
+            return
+        cmd = self._slash_menu().current_cmd()
+        if not cmd:
+            return
+        prompt = self.query_one("#prompt", Input)
+        prompt.value = cmd + " "
+        prompt.cursor_position = len(prompt.value)
+        self._refresh_slash_hints(prompt.value)
+
+    def action_slash_next(self) -> None:
+        if self._picker_open():
+            self._picker().move(1)
+            return
+        if self._slash_open():
+            self._slash_menu().move(1)
+
+    def action_slash_prev(self) -> None:
+        if self._picker_open():
+            self._picker().move(-1)
+            return
+        if self._slash_open():
+            self._slash_menu().move(-1)
+
     def action_interrupt(self) -> None:
         """打断当前这一轮生成,不自动发队列里的下一条。"""
+        if self._picker_open():
+            self._hide_picker(focus_input=True)
+            return
+        if self._slash_open() and not self._is_generating():
+            self._hide_slash_hints()
+            return
         if not self._is_generating():
             return
         if self._pending_prompt is None:
@@ -874,6 +1549,9 @@ class AgentApp(App):
 
     def action_interrupt_or_quit(self) -> None:
         """生成中 Ctrl+C 打断;空闲时沿用 Textual 的退出提示。"""
+        if self._picker_open():
+            self._hide_picker(focus_input=True)
+            return
         if self._is_generating():
             self.action_interrupt()
             return
@@ -937,9 +1615,9 @@ class AgentApp(App):
         self._thinking_text = ""
         self._answer_text = ""
         self._wait_t0 = time.monotonic()
-        self._live_in = _est_tokens(self._current_prompt)
+        self._live_in = self._idle_occupancy() + _est_tokens(self._current_prompt)
         self._live_out = 0
-        # run_agent 里会按整段历史再估一遍 ↑
+        # run_agent 里会按整段请求(系统+工具+历史+工具结果)再校准 ↑
         self._refresh_footer_meta()
         self._tick_turn()
         self._wait_timer = self.set_interval(0.08, self._tick_turn)
@@ -970,14 +1648,28 @@ class AgentApp(App):
         self.query_one(ChatLog).scroll_end(animate=False)
 
     def _fmt_tok(self, n: int) -> str:
-        n = max(0, int(n))
-        if n >= 1_000_000:
-            return f"{n / 1_000_000:.1f}m".replace(".0m", "m")
-        if n >= 10_000:
-            return f"{n // 1000}k"
-        if n >= 1000:
-            return f"{n / 1000:.1f}k".replace(".0k", "k")
-        return str(n)
+        return fmt_tok(n)
+
+    def _idle_occupancy(self) -> int:
+        """下一轮会带上的上下文:系统 + 工具定义 + 摘要/历史。"""
+        try:
+            hist = self._store.context_tokens(self._session_id)
+        except Exception:
+            hist = 0
+        return _tools_tokens() + _est_tokens(_system_prompt()) + hist
+
+    def _occupancy_tokens(self) -> int:
+        if self._live_in or self._live_out:
+            return max(0, self._live_in) + max(0, self._live_out)
+        return self._idle_occupancy()
+
+    def _sync_live_in(self, working: list[dict]) -> None:
+        est = _messages_tokens(working) + _tools_tokens()
+        if self._got_official:
+            self._live_in = max(self._live_in, est)
+        else:
+            self._live_in = est
+        self._refresh_footer_meta()
 
     def _refresh_footer_meta(self) -> None:
         model = str(CONFIG.get("model") or "")
@@ -986,16 +1678,13 @@ class AgentApp(App):
         parts = []
         if model:
             parts.append(model)
-        parts.append(f"↑ {inp}")
-        parts.append(f"↓ {out}")
-        parts.append(f"tot {inp + out}")
-        try:
-            used = self._store.context_tokens(self._session_id)
-        except Exception:
-            used = 0
+        parts.append(f"↑ {fmt_tok(inp)}")
+        parts.append(f"↓ {fmt_tok(out)}")
+        parts.append(f"tot {fmt_tok(inp + out)}")
+        used = self._occupancy_tokens()
         window = int(getattr(self._store, "model_window", 0) or 0)
         if window:
-            parts.append(f"{self._fmt_tok(used)}/{self._fmt_tok(window)}")
+            parts.append(f"{fmt_tok(used)}/{fmt_tok(window)}")
         self.query_one(AgentFooter).meta = "  ·  ".join(parts)
 
     def _set_live_out(self, thinking: str, answer: str) -> None:
@@ -1042,41 +1731,107 @@ class AgentApp(App):
         interrupted = False
         self._store.add_message(self._session_id, "user", prompt)
         self._store.set_title_if_empty(self._session_id, prompt)
-        messages = await prepare_context(self._store, self._session_id)
-        self._live_in = sum(_est_tokens(m["content"]) for m in messages)
-        self._refresh_footer_meta()
+        history = await prepare_context(self._store, self._session_id)
+        working: list[dict] = [{"role": "system", "content": _system_prompt()}]
+        working.extend(history)
+        tools = openai_tools()
+        self._sync_live_in(working)
 
         try:
-            async for kind, payload in ask_stream(messages):
-                try:
-                    if get_current_worker().is_cancelled:
-                        interrupted = True
-                        break
-                except Exception:
-                    pass
-                if kind == "usage":
-                    self._apply_usage(payload)
-                    continue
-                if self._waiting:
-                    self._waiting = False
-                if kind == "thinking":
-                    thinking += str(payload)
-                else:
-                    answer += str(payload)
-                self._thinking_text = thinking
-                self._answer_text = answer
-                self._set_live_out(thinking, answer)
-                if turn is not None:
-                    elapsed = time.monotonic() - self._wait_t0
-                    turn.show_stream(
-                        thinking,
-                        answer,
-                        elapsed=elapsed,
-                        out_tokens=_est_tokens(thinking),
+            for _round in range(16):
+                round_answer = ""
+                calls: list = []
+                async for kind, payload in ask_stream(working, tools=tools):
+                    try:
+                        if get_current_worker().is_cancelled:
+                            interrupted = True
+                            break
+                    except Exception:
+                        pass
+                    if kind == "usage":
+                        self._apply_usage(payload)
+                        continue
+                    if kind == "tool_calls":
+                        calls = list(payload or [])
+                        continue
+                    if self._waiting:
+                        self._waiting = False
+                    if kind == "thinking":
+                        thinking += str(payload)
+                    else:
+                        round_answer += str(payload)
+                    answer = round_answer
+                    self._thinking_text = thinking
+                    self._answer_text = answer
+                    self._set_live_out(thinking, answer)
+                    if turn is not None:
+                        elapsed = time.monotonic() - self._wait_t0
+                        turn.show_stream(
+                            thinking,
+                            answer,
+                            elapsed=elapsed,
+                            out_tokens=_est_tokens(thinking),
+                        )
+                        self._stick_bottom()
+                    await asyncio.sleep(0)
+                if interrupted:
+                    break
+                if not calls:
+                    answer = round_answer
+                    break
+                assistant_msg: dict = {
+                    "role": "assistant",
+                    "tool_calls": [
+                        {
+                            "id": c.get("id") or f"call_{i}",
+                            "type": "function",
+                            "function": {
+                                "name": c.get("name") or "",
+                                "arguments": c.get("arguments") or "{}",
+                            },
+                        }
+                        for i, c in enumerate(calls)
+                    ],
+                }
+                if round_answer:
+                    assistant_msg["content"] = round_answer
+                working.append(assistant_msg)
+                for call in calls:
+                    name = str(call.get("name") or "")
+                    raw_args = call.get("arguments") or "{}"
+                    try:
+                        args = json.loads(raw_args)
+                    except json.JSONDecodeError:
+                        args = {}
+                    if not isinstance(args, dict):
+                        args = {}
+                    title = tool_title(name, args)
+                    card = None
+                    if turn is not None:
+                        if self._waiting:
+                            self._waiting = False
+                            elapsed = time.monotonic() - self._wait_t0
+                            turn.show_stream(
+                                thinking,
+                                answer,
+                                elapsed=elapsed,
+                                out_tokens=_est_tokens(thinking),
+                            )
+                        card = await turn.begin_tool(title)
+                        self._stick_bottom()
+                    result = await execute_tool_async(name, args)
+                    if card is not None:
+                        card.finish(name, result)
+                        self._stick_bottom()
+                    working.append(
+                        {
+                            "role": "tool",
+                            "tool_call_id": call.get("id") or "",
+                            "content": result,
+                        }
                     )
-                    self._stick_bottom()
-                # 把时间片还给 UI,否则缓冲区里积了一堆 delta 会一次刷完,看起来像卡住
-                await asyncio.sleep(0)
+                    self._sync_live_in(working)
+                    await asyncio.sleep(0)
         except asyncio.CancelledError:
             interrupted = True
         except Exception as exc:
@@ -1103,6 +1858,7 @@ class AgentApp(App):
                     answer.strip(),
                     thinking=thinking,
                 )
+            self._refresh_footer_meta()
             self._stick_bottom()
             self._resume_after_interrupt()
             return
@@ -1128,6 +1884,7 @@ class AgentApp(App):
             # 折叠时不要把思考正文画出来,否则会和下面的回复叠在一起
             if thinking and not turn.query_one("#thinking", Collapsible).collapsed:
                 turn._flush_thinking()
+        self._refresh_footer_meta()
         self._stick_bottom()
         self._hold_queue = False
         self.call_after_refresh(self._send_next_queued)

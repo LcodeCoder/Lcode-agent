@@ -50,17 +50,25 @@ async def llm_summary(blob: str) -> str:
     return (text or "").strip()
 
 
-async def prepare_context(store: Store, session_id: str) -> list[dict[str, str]]:
-    """若达到窗口百分比阈值,压缩旧段后再返回要发给模型的 messages。"""
-    if not store.needs_compress(session_id):
+async def prepare_context(
+    store: Store,
+    session_id: str,
+    *,
+    force: bool = False,
+    hint: str = "",
+) -> list[dict[str, str]]:
+    """若达到窗口百分比阈值(或手动 /zip),压缩旧段后再返回要发给模型的 messages。"""
+    if not force and not store.needs_compress(session_id):
         return store.context_for_model(session_id)
 
-    prefix, _tail = store.split_overflow(session_id)
+    prefix, _tail = store.split_overflow(session_id, force=force)
     if not prefix:
         return store.context_for_model(session_id)
 
     budget = store.summary_budget()
     draft = extractive_summary(store._summary_of(session_id), prefix, budget)
+    if hint.strip():
+        draft = f"用户要求保留：{hint.strip()}\n\n{draft}"
     polished = await llm_summary(draft)
     summary = _clip(polished or draft, budget)
     store.apply_summary(session_id, summary, prefix[-1].id)

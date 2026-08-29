@@ -211,6 +211,37 @@ class Store:
             return sid
         return self.create_session(path)
 
+    def list_sessions_for_project(self, project_path: str | None = None) -> list[dict]:
+        path = project_path or self._project_path or current_project_path()
+        rows = self._conn.execute(
+            """
+            SELECT s.id, s.title, s.updated_at,
+                   (SELECT COUNT(*) FROM message m WHERE m.session_id=s.id) AS n
+            FROM session s
+            WHERE s.project_path=?
+            ORDER BY s.updated_at DESC, s.created_at DESC
+            """,
+            (path,),
+        ).fetchall()
+        return [
+            {
+                "id": str(r["id"]),
+                "title": str(r["title"] or ""),
+                "updated_at": int(r["updated_at"] or 0),
+                "n": int(r["n"] or 0),
+            }
+            for r in rows
+        ]
+
+    def switch_session(self, session_id: str) -> str:
+        row = self._conn.execute(
+            "SELECT id FROM session WHERE id=?", (session_id,)
+        ).fetchone()
+        if not row:
+            raise ValueError("窗口不存在")
+        self._attach(session_id, self._fetch_messages(session_id))
+        return session_id
+
     def _attach(self, session_id: str, messages: list[Message]) -> None:
         self._session_id = session_id
         self._messages = list(messages)
@@ -366,11 +397,15 @@ class Store:
     def needs_compress(self, session_id: str) -> bool:
         return self.context_tokens(session_id) > self.context_limit
 
-    def split_overflow(self, session_id: str) -> tuple[list[Message], list[Message]]:
-        """超窗时:前面折进摘要,尾巴尽量留到 模型窗口 - 摘要预算。"""
+    def split_overflow(
+        self, session_id: str, *, force: bool = False
+    ) -> tuple[list[Message], list[Message]]:
+        """超窗时:前面折进摘要,尾巴尽量留到 compact 阈值。force 时至少压掉尾部以外的旧文。"""
         live = self.live_messages(session_id)
         if not live:
             return [], []
+        if force and len(live) > 2:
+            return live[:-2], live[-2:]
         tail_budget = self.context_limit - self.summary_budget()
         if tail_budget < 32:
             tail_budget = max(32, self.context_limit // 2)
