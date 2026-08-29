@@ -1457,6 +1457,10 @@ class AgentApp(App):
     # Input.Submitted 表示用户在输入框按了回车。
     def on_input_submitted(self, event: Input.Submitted) -> None:
         prompt = event.value.strip()          # event.value 是输入框当前内容
+        if self._slash_open() and " " not in prompt:
+            picked = self._slash_menu().current_cmd()
+            if picked:
+                prompt = picked
         if not prompt:                        # 空输入直接忽略
             return
         event.input.value = ""                # 清空输入框,准备下一次输入
