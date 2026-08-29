@@ -179,12 +179,14 @@ name = "lcode"
 version = "0.1.0"
 source = { virtual = "." }
 dependencies = [
+    { name = "aiohttp" },
     { name = "textual" },
     { name = "textual-dev" },
 ]
 
 [package.metadata]
 requires-dist = [
+    { name = "aiohttp", specifier = ">=3.11.0" },
     { name = "textual", extras = ["dev"], specifier = ">=8.2.8" },
     { name = "textual-dev", specifier = ">=1.8.0" },
 ]
