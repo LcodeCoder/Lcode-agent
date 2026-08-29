@@ -3,11 +3,8 @@
 运行方式:
     uv run python -m ai.openai_protocol
 
-读 config.json 里的:
-    url          基础地址,已经带 /v1
-    apiKey       密钥
-    requestType  completions = 旧协议, responses = 新协议
-    model        用哪个模型
+读项目 config.json 里的 url / requestType / model。
+密钥只来自环境变量 LCODE_API_KEY 或 ~/.lcode/secrets.json。
 
 TUI 用 ask_stream(messages):每来一块就 yield ("thinking", 文本)、("answer", 文本)
 或 ("usage", 用量 dict)。messages 是多轮 [{role, content}, ...]。
@@ -16,27 +13,17 @@ TUI 用 ask_stream(messages):每来一块就 yield ("thinking", 文本)、("answ
 
 import asyncio
 import json
-from pathlib import Path
 
 import aiohttp
 
-CONFIG_PATH = Path(__file__).parent.parent / "config.json"
+from ai.settings import api_key, load_runtime
 
-
-def load_config() -> dict:
-    """读配置;文件没有或坏了就返回空 dict。"""
-    try:
-        return json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
-    except (FileNotFoundError, json.JSONDecodeError):
-        return {}
-
-
-CONFIG = load_config()
+CONFIG = load_runtime()
 
 BASE_URL = str(CONFIG.get("url") or "").rstrip("/")
-API_KEY = str(CONFIG.get("apiKey") or "")
 REQUEST_TYPE = str(CONFIG.get("requestType") or "completions").strip().lower()
 MODEL = str(CONFIG.get("model") or "deepseek-v4-flash")
+API_KEY = api_key()
 
 # url 已经是 .../v1,这里只加后半段,不要再写 /v1
 COMPLETIONS_URL = BASE_URL + "/chat/completions"
@@ -51,7 +38,7 @@ _model_limits_cache: dict | None = None
 
 def headers() -> dict:
     return {
-        "Authorization": f"Bearer {API_KEY}",
+        "Authorization": f"Bearer {api_key()}",
         "Content-Type": "application/json",
     }
 
@@ -459,8 +446,8 @@ async def ask(prompt: str | list[dict]) -> str:
 
 
 async def main() -> None:
-    if not BASE_URL or not API_KEY:
-        raise SystemExit("config.json 里缺少 url 或 apiKey")
+    if not BASE_URL or not api_key():
+        raise SystemExit("缺少 url,或未设置 LCODE_API_KEY / ~/.lcode/secrets.json")
 
     print("url   =", BASE_URL)
     print("协议  =", REQUEST_TYPE)

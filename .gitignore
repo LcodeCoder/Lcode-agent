@@ -2,3 +2,6 @@
 __pycache__/
 *.pyc
 .lcode/
+.env
+secrets.json
+_tmp_*.py

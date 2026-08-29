@@ -35,28 +35,19 @@ from textual.worker import get_current_worker
 
 from ai.compress import prepare_context
 from ai.openai_protocol import ask_stream, fetch_model_limits
+from ai.settings import get_permission_mode, load_runtime, save_permission_mode
 from ai.store import Store
 from ai.tools import (
     execute_tool_async,
     openai_tools,
+    permit_preview,
     set_write_hook,
+    tool_is_sensitive,
     tool_result_summary,
     tool_title,
 )
 
-# config.json 的路径:与 main.py 同目录
-CONFIG_PATH = Path(__file__).parent / "config.json"
-
-
-def load_config() -> dict:
-    """读取 config.json;文件缺失或格式错误时返回空 dict,程序不会崩溃。"""
-    try:
-        return json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
-    except (FileNotFoundError, json.JSONDecodeError):
-        return {}
-
-
-CONFIG = load_config()
+CONFIG = load_runtime()
 
 
 def _est_tokens(text: str) -> int:
@@ -118,15 +109,48 @@ def _tools_tokens() -> int:
     return _TOOLS_TOKENS_CACHE
 
 
+_RULE_FILES = ("AGENTS.md", "LCODE.md")
+_RULES_CHAR_CAP = 16_000
+
+
+def _project_rules() -> str:
+    chunks: list[str] = []
+    used = 0
+    root = Path.cwd()
+    for name in _RULE_FILES:
+        path = root / name
+        if not path.is_file():
+            continue
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace").strip()
+        except OSError:
+            continue
+        if not text:
+            continue
+        remain = _RULES_CHAR_CAP - used
+        if remain <= 80:
+            break
+        if len(text) > remain:
+            text = text[:remain].rstrip() + "\n…"
+        chunks.append(f"Project rules from {name}:\n{text}")
+        used += len(text)
+    return "\n\n".join(chunks)
+
+
 def _system_prompt() -> str:
     cwd = str(Path.cwd())
-    return (
+    body = (
         "You are Lcode, a coding agent in the user's project. "
         f"Workspace: {cwd}. Use tools to read and edit files; "
         "do not guess file contents. Prefer search_replace for edits. "
+        "Use write to create new files or overwrite a whole file. "
         "Use grep and list_dir to explore. Run commands with "
         "run_terminal_command."
     )
+    rules = _project_rules()
+    if rules:
+        body += "\n\n" + rules
+    return body
 
 
 def _rel_time(ts: int) -> str:
@@ -175,29 +199,34 @@ _LETTERS: dict[str, list[str]] = {
 _YELLOW = "#f5d90a"
 _GREY = "#7a7f8a"
 
-# 中国结配色:红绳 + 金线
+# 灯笼:黄纸椭圆、红帽红穗,中间两边宽、上下略收。
 _RED = "#e33333"
 _GOLD = "#f5d90a"
-
-# 中国结:11 行 × 7 列,中轴第 4 格,跟 5 行字标对齐。短行空格必须留够,否则中轴会跳。
-_KNOT_AXIS = 3
-_KNOT: list[str] = [
-    "   ║   ",
-    "  ╔█╗  ",
-    "╔═╝█╚═╗",
-    "║ ╔█╗ ║",
-    "╚═╗█╔═╝",
-    "  ║█║  ",
-    "╔═╝█╚═╗",
-    "║ ╚█╝ ║",
-    "╚═╗█╔═╝",
-    " ╚███╝ ",
-    "  ║ ║  ",
+_LANTERN: list[str] = [
+    "        ║        ",
+    "       ███       ",
+    "     ▼▼▼▼▼▼▼     ",
+    "   █▀▀▀▀▀▀▀▀▀█   ",
+    "  ██│█│█│█│█│██  ",
+    " ███│█│█│█│█│███ ",
+    " ███│█│█│█│█│███ ",
+    " ███│█│█│█│█│███ ",
+    "  ██│█│█│█│█│██  ",
+    "   █▄▄▄▄▄▄▄▄▄█   ",
+    "     ▼▼▼▼▼▼▼     ",
+    "     │││││││     ",
+    "        ║        ",
+    "       ═╩═       ",
+    "        ║        ",
 ]
 _GOLD_DIM = "#8a6a08"
 _GOLD_LIT = "#fff3a0"
 _RED_DIM = "#8a1c1c"
 _RED_LIT = "#ff6a6a"
+_PAPER_DIM = "#c48a12"
+_PAPER_LIT = "#ffe14a"
+_RIB_DIM = "#8a5a08"
+_RIB_LIT = "#d4a01a"
 
 
 def _lcode_word() -> Text:
@@ -233,30 +262,36 @@ def _wind_lit(t: float, row: int, col: int) -> float:
     return max(0.0, min(1.0, k))
 
 
-def _chinese_knot(t: float = 0.0) -> Text:
-    """中国结挂着不动;光在红绳金线上走,底穗用粗细变化像被风吹,不整块挪位置。"""
-    knot = Text(no_wrap=True, overflow="crop")
-    last = len(_KNOT) - 1
-    for i, line in enumerate(_KNOT):
+def _lantern(t: float = 0.0) -> Text:
+    """黄椭圆灯笼:红帽红须,身子不动,纸面亮暗,底穗粗细变。"""
+    lamp = Text(no_wrap=True, overflow="crop")
+    last = len(_LANTERN) - 1
+    glow_all = 0.5 + 0.5 * math.sin(t * 2.4)
+    for i, line in enumerate(_LANTERN):
         if i:
-            knot.append("\n")
+            lamp.append("\n")
         chars = list(line)
         if i == last:
-            # 穗子位置不动,只在 ║ / │ 之间换,像线被风吹得忽明忽细
-            left_n = math.sin(t * 2.05)
-            right_n = math.sin(t * 2.05 + 1.3)
-            chars[2] = "│" if left_n > 0.25 else "║"
-            chars[4] = "│" if right_n > 0.25 else "║"
+            chars[8] = "│" if math.sin(t * 2.05) > 0.25 else "║"
         for j, ch in enumerate(chars):
             if ch == " ":
-                knot.append(" ")
+                lamp.append(" ")
                 continue
-            glow = _wind_lit(t, i, j)
-            if j == _KNOT_AXIS or i in (0, last) or ch == "█":
-                knot.append(ch, style=_lerp_hex(_GOLD_DIM, _GOLD_LIT, glow))
+            wind = _wind_lit(t, i, j)
+            k = max(wind, glow_all)
+            if i == 0 or (i in (12, 14) and ch in "║│"):
+                # 顶绳红,底穗黄
+                if i == 0:
+                    lamp.append(ch, style=_lerp_hex(_RED_DIM, _RED_LIT, k))
+                else:
+                    lamp.append(ch, style=_lerp_hex(_GOLD_DIM, _GOLD_LIT, k))
+            elif i in (1, 2, 10, 11, 13) or ch in "▼═╩":
+                lamp.append(ch, style=_lerp_hex(_RED_DIM, _RED_LIT, k))
+            elif ch == "│" and 4 <= i <= 8:
+                lamp.append(ch, style=_lerp_hex(_RIB_DIM, _RIB_LIT, k))
             else:
-                knot.append(ch, style=_lerp_hex(_RED_DIM, _RED_LIT, glow))
-    return knot
+                lamp.append(ch, style=_lerp_hex(_PAPER_DIM, _PAPER_LIT, k))
+    return lamp
 
 
 def _cwd_display() -> str:
@@ -276,7 +311,7 @@ def _lcode_mark(version: str) -> Table:
 
     status = Text()
     status.append("◆ ", style=_RED)
-    status.append("中国结", style=f"bold {_RED}")
+    status.append("灯笼", style=f"bold {_RED}")
     status.append("已挂好！", style=f"bold {_YELLOW}")
     status.append("    ", style="dim")
     status.append("Ctrl+Q 退出", style="dim")
@@ -299,11 +334,11 @@ def _lcode_mark(version: str) -> Table:
 
 
 def _welcome_banner(version: str, t: float = 0.0) -> RenderableType:
-    """欢迎横幅:左边字标,右边中国结随风轻摆。"""
+    """欢迎横幅:左边字标,右边黄椭圆灯笼。"""
     art = Table.grid(padding=(0, 3), expand=False, pad_edge=False)
     art.add_column(vertical="top")
     art.add_column(vertical="top", no_wrap=True)
-    art.add_row(_lcode_mark(version), _chinese_knot(t))
+    art.add_row(_lcode_mark(version), _lantern(t))
     return art
 
 
@@ -668,6 +703,10 @@ class ToolCall(Widget):
         expand = False
         if name == "search_replace" and self._raw.startswith("已替换"):
             expand = True
+        elif name in ("write", "write_file") and (
+            self._raw.startswith("已写入") or self._raw.startswith("已覆盖")
+        ):
+            expand = True
         elif self._raw.startswith("工具失败") or self._raw.startswith("找不到"):
             expand = True
         box.collapsed = not expand
@@ -845,6 +884,8 @@ SLASH_COMMANDS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
     ("/changewin", "打开窗口列表选择会话，也可跟 id", ("/win", "/change-win")),
     ("/zip", "手动压缩上下文，可加保留提示", ("/compact",)),
     ("/history", "回退到某次提问前的代码和对话", ("/rewind", "/undo")),
+    ("/ask", "切换到 ask：敏感操作先问你", ()),
+    ("/pass", "切换到 pass：一条龙不问", ()),
 )
 
 
@@ -1220,6 +1261,37 @@ class HistoryPicker(Vertical):
         self.post_message(self.Picked(str(current["id"]), oid))
 
 
+class PermitBar(Static):
+    """ask 模式下等用户允许或拒绝敏感操作。"""
+
+    can_focus = True
+
+    DEFAULT_CSS = """
+    PermitBar {
+        width: 1fr;
+        height: 1;
+        background: ansi_default;
+        padding: 0 1;
+        text-wrap: nowrap;
+        overflow: hidden;
+        display: none;
+        color: grey;
+    }
+    """
+
+    def show_ask(self, preview: str) -> None:
+        line = Text()
+        line.append("允许?  ", style="bold yellow")
+        line.append((preview or "").strip()[:80])
+        line.append("    Y允许  N拒绝", style="dim")
+        self.update(line)
+        self.display = True
+
+    def hide_ask(self) -> None:
+        self.display = False
+        self.update("")
+
+
 def _history_prompt(row: dict) -> Text:
     line = Text()
     title = " ".join(str(row.get("title") or "").split()) or "无标题"
@@ -1266,6 +1338,9 @@ class AgentApp(App):
         Binding("down", "slash_next", show=False, priority=True),
         Binding("up", "slash_prev", show=False, priority=True),
         Binding("enter", "confirm_overlay", show=False, priority=True),
+        Binding("shift+tab", "toggle_perm_mode", show=False, priority=True),
+        Binding("y", "permit_yes", show=False, priority=True),
+        Binding("n", "permit_no", show=False, priority=True),
     ]
 
     # 内联样式表。Textual 用 CSS 描述布局和外观。
@@ -1372,6 +1447,13 @@ class AgentApp(App):
         display: none;
         padding: 0 1 1 1;
     }
+    PermitBar {
+        width: 1fr;
+        height: 1;
+        background: ansi_default;
+        padding: 0 1;
+        display: none;
+    }
     """
 
     def __init__(self, *args, **kwargs) -> None:
@@ -1400,6 +1482,8 @@ class AgentApp(App):
         self._checkpoint_id: str | None = None
         self._run_id = 0
         self._writes_frozen = False
+        self._perm_mode = get_permission_mode()
+        self._permit_future: asyncio.Future | None = None
 
     # compose() 返回界面上所有部件,从上到下、按 yield 顺序排列。
     # 部件可以带 id(如 id="output"),之后用 query_one("#output") 精准拿到它。
@@ -1411,6 +1495,7 @@ class AgentApp(App):
             yield SessionPicker(id="win-picker")
             yield HistoryPicker(id="hist-picker")
             yield Input(placeholder="Ask the Lcode something, then Enter, bro.", id="prompt")
+            yield PermitBar(id="permit-bar")
         yield AgentFooter()                                       # 底部:模型 + token,右边 palette
 
     # on_mount 在界面第一次渲染完成后调用,是初始化的好地方。
@@ -1520,7 +1605,15 @@ class AgentApp(App):
                 return
             self._show_history_picker(rows)
             return
-        await self._note("未知命令。可用: /new  /changewin  /zip  /history")
+        if cmd == "/ask":
+            self._set_perm_mode("ask")
+            await self._note("已切到 ask：改文件和终端会先问你。Shift+Tab 也可切换。")
+            return
+        if cmd == "/pass":
+            self._set_perm_mode("pass")
+            await self._note("已切到 pass：一条龙，不再询问。Shift+Tab 也可切换。")
+            return
+        await self._note("未知命令。可用: /new  /changewin  /zip  /history  /ask  /pass")
 
     async def _note(self, text: str) -> None:
         chat = self.query_one(ChatLog)
@@ -1811,15 +1904,85 @@ class AgentApp(App):
 
     def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
         if action == "confirm_overlay":
-            return self._picker_open() or self._hist_open()
+            return self._picker_open() or self._hist_open() or self._permit_open()
+        if action in ("permit_yes", "permit_no"):
+            return self._permit_open()
         return True
 
     def action_confirm_overlay(self) -> None:
+        if self._permit_open():
+            self._resolve_permit(True)
+            return
         if self._hist_open():
             self._hist().confirm()
             return
         if self._picker_open():
             self._picker().confirm()
+
+    def action_permit_yes(self) -> None:
+        self._resolve_permit(True)
+
+    def action_permit_no(self) -> None:
+        self._resolve_permit(False)
+
+    def action_toggle_perm_mode(self) -> None:
+        nxt = "pass" if self._perm_mode == "ask" else "ask"
+        self._set_perm_mode(nxt)
+
+    def _set_perm_mode(self, mode: str) -> None:
+        self._perm_mode = save_permission_mode(mode)
+        self._refresh_footer_meta()
+
+    def _permit_bar(self) -> PermitBar:
+        return self.query_one("#permit-bar", PermitBar)
+
+    def _permit_open(self) -> bool:
+        try:
+            return bool(self._permit_bar().display)
+        except Exception:
+            return False
+
+    def _hide_permit(self) -> None:
+        try:
+            self._permit_bar().hide_ask()
+        except Exception:
+            pass
+
+    def _resolve_permit(self, allow: bool) -> None:
+        fut = self._permit_future
+        self._hide_permit()
+        if fut is not None and not fut.done():
+            fut.set_result(bool(allow))
+        self._permit_future = None
+        try:
+            self.query_one("#prompt", Input).focus()
+        except Exception:
+            pass
+
+    async def _confirm_tool(self, name: str, args: dict) -> bool:
+        if self._perm_mode != "ask":
+            return True
+        if not tool_is_sensitive(name, args):
+            return True
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future = loop.create_future()
+        self._permit_future = fut
+        bar = self._permit_bar()
+        bar.show_ask(permit_preview(name, args))
+        try:
+            self.set_focus(bar)
+        except Exception:
+            pass
+        try:
+            return bool(await fut)
+        finally:
+            if self._permit_future is fut:
+                self._permit_future = None
+            self._hide_permit()
+            try:
+                self.query_one("#prompt", Input).focus()
+            except Exception:
+                pass
 
     def action_slash_complete(self) -> None:
         if self._hist_open():
@@ -1860,6 +2023,9 @@ class AgentApp(App):
 
     def action_interrupt(self) -> None:
         """打断当前这一轮生成,不自动发队列里的下一条。"""
+        if self._permit_open():
+            self._resolve_permit(False)
+            return
         if self._hist_open():
             if self._hist().back_or_close():
                 try:
@@ -1885,6 +2051,8 @@ class AgentApp(App):
 
     def action_interrupt_or_quit(self) -> None:
         """生成中 Ctrl+C 打断;空闲时沿用 Textual 的退出提示。"""
+        if self._permit_open():
+            self._resolve_permit(False)
         if self._hist_open():
             if not self._hist().back_or_close():
                 self._hide_hist(focus_input=True)
@@ -2021,6 +2189,7 @@ class AgentApp(App):
         parts.append(f"↑ {fmt_tok(inp)}")
         parts.append(f"↓ {fmt_tok(out)}")
         parts.append(f"tot {fmt_tok(inp + out)}")
+        parts.append("pass" if getattr(self, "_perm_mode", "ask") == "pass" else "ask")
         used = self._occupancy_tokens()
         window = int(getattr(self._store, "model_window", 0) or 0)
         if window:
@@ -2170,7 +2339,16 @@ class AgentApp(App):
                             )
                         card = await turn.begin_tool(title)
                         self._stick_bottom()
-                    result = await execute_tool_async(name, args)
+                    allowed = True
+                    if run_id == self._run_id:
+                        allowed = await self._confirm_tool(name, args)
+                    if run_id != self._run_id:
+                        interrupted = True
+                        break
+                    if not allowed:
+                        result = "用户拒绝了这次操作。"
+                    else:
+                        result = await execute_tool_async(name, args)
                     if card is not None:
                         card.finish(name, result)
                         self._stick_bottom()
@@ -2203,6 +2381,10 @@ class AgentApp(App):
             shown_out = self._live_out
             self._commit_live_usage()
             self._checkpoint_id = None
+            if self._permit_future is not None and not self._permit_future.done():
+                self._permit_future.set_result(False)
+            self._permit_future = None
+            self._hide_permit()
 
         if run_id != self._run_id:
             return

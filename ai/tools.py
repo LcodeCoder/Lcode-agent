@@ -89,6 +89,30 @@ _SPECS: list[dict] = [
         },
     },
     {
+        "name": "write",
+        "description": "Create or overwrite a file. Parent directories are created. Prefer search_replace for small edits.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "file_path": {"type": "string"},
+                "contents": {"type": "string", "description": "Full file contents."},
+            },
+            "required": ["file_path", "contents"],
+        },
+    },
+    {
+        "name": "write_file",
+        "description": "Alias of write.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "file_path": {"type": "string"},
+                "contents": {"type": "string"},
+            },
+            "required": ["file_path", "contents"],
+        },
+    },
+    {
         "name": "search_replace",
         "description": "Replace an exact string in a file. old_string must match once unless replace_all.",
         "parameters": {
@@ -229,8 +253,11 @@ def execute_tool(name: str, arguments: dict) -> str:
         key = "grep"
     if key == "bash":
         key = "run_terminal_command"
+    if key == "write_file":
+        key = "write"
     fn = {
         "read_file": _read_file,
+        "write": _write_file,
         "search_replace": _search_replace,
         "list_dir": _list_dir,
         "grep": _grep,
@@ -269,6 +296,12 @@ def tool_title(name: str, arguments: dict) -> str:
     args = arguments or {}
     if name in ("read_file",):
         return f"read_file {args.get('target_file') or ''}".strip()
+    if name in ("write", "write_file"):
+        raw = str(args.get("file_path") or args.get("target_file") or "")
+        try:
+            return f"write {_relpath(_safe_path(raw))}"
+        except Exception:
+            return f"write {raw}".strip()
     if name == "search_replace":
         raw = str(args.get("file_path") or "")
         try:
@@ -298,6 +331,10 @@ def tool_result_summary(name: str, result: str) -> str:
         if first.startswith("已替换"):
             return first.split(":", 1)[0].strip()
         return first[:40]
+    if key in ("write", "write_file"):
+        if first.startswith("已写入") or first.startswith("已覆盖"):
+            return first.split(":", 1)[0].strip()
+        return first[:40]
     if key == "read_file":
         if not result:
             return "空"
@@ -314,6 +351,46 @@ def tool_result_summary(name: str, result: str) -> str:
     if key == "todo_write":
         return f"{len((result or '').splitlines())} 项"
     return first[:40]
+
+
+def normalize_tool_name(name: str) -> str:
+    key = (name or "").strip()
+    if key == "write_file":
+        return "write"
+    if key == "bash":
+        return "run_terminal_command"
+    if key == "grep_search":
+        return "grep"
+    return key
+
+
+def tool_is_sensitive(name: str, arguments: dict | None = None) -> bool:
+    """ask 模式下要先问用户的操作:改文件、覆盖文件、跑终端。"""
+    key = normalize_tool_name(name)
+    return key in ("run_terminal_command", "search_replace", "write")
+
+
+def permit_preview(name: str, arguments: dict | None = None) -> str:
+    args = arguments or {}
+    key = normalize_tool_name(name)
+    if key == "run_terminal_command":
+        cmd = str(args.get("command") or "").strip()
+        return f"$ {cmd}" if cmd else "$ （空命令）"
+    if key == "write":
+        path = str(args.get("file_path") or args.get("target_file") or "")
+        try:
+            dest = _safe_path(path)
+            kind = "覆盖" if dest.is_file() else "新建"
+            return f"write {kind} {_relpath(dest)}"
+        except Exception:
+            return f"write {path}"
+    if key == "search_replace":
+        path = str(args.get("file_path") or "")
+        try:
+            return f"search_replace {_relpath(_safe_path(path))}"
+        except Exception:
+            return f"search_replace {path}"
+    return tool_title(name, args)
 
 
 _DIFF_CONTEXT = 4
@@ -496,6 +573,69 @@ def _search_replace(args: dict) -> str:
     else:
         path.write_text(text.replace(old, new, 1), encoding="utf-8")
     return preview
+
+
+def format_write_result(path: Path, old: str, new: str, *, created: bool) -> str:
+    rel = _relpath(path)
+    if created:
+        header = f"已写入 新文件: {rel}"
+        lines = new.splitlines()
+        if not lines and new:
+            lines = [new]
+        rows = [f"+{i:>5}|{line}" for i, line in enumerate(lines, start=1)]
+        body = "\n".join(_clip_rows(rows))
+        return f"{header}\n\n{body}" if body else header
+    if old == new:
+        return f"已覆盖: {rel}（内容相同）"
+    old_lines = old.splitlines()
+    new_lines = new.splitlines()
+    matcher = difflib.SequenceMatcher(a=old_lines, b=new_lines, autojunk=False)
+    old_ln = 1
+    new_ln = 1
+    rows: list[str] = []
+    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+        if tag == "equal":
+            for line in new_lines[j1:j2]:
+                rows.append(f" {new_ln:>5}|{line}")
+                new_ln += 1
+                old_ln += 1
+        elif tag == "delete":
+            for line in old_lines[i1:i2]:
+                rows.append(f"-{old_ln:>5}|{line}")
+                old_ln += 1
+        elif tag == "insert":
+            for line in new_lines[j1:j2]:
+                rows.append(f"+{new_ln:>5}|{line}")
+                new_ln += 1
+        else:
+            for line in old_lines[i1:i2]:
+                rows.append(f"-{old_ln:>5}|{line}")
+                old_ln += 1
+            for line in new_lines[j1:j2]:
+                rows.append(f"+{new_ln:>5}|{line}")
+                new_ln += 1
+    body = "\n".join(_clip_rows(rows))
+    header = f"已覆盖: {rel}"
+    return f"{header}\n\n{body}" if body else header
+
+
+def _write_file(args: dict) -> str:
+    raw_path = str(args.get("file_path") or args.get("target_file") or args.get("path") or "")
+    path = _safe_path(raw_path)
+    contents = args.get("contents")
+    if contents is None:
+        contents = args.get("content")
+    if contents is None:
+        return "缺少 contents"
+    text = str(contents)
+    created = not path.is_file()
+    old = ""
+    if not created:
+        old = path.read_text(encoding="utf-8", errors="replace")
+    _note_write(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+    return format_write_result(path, old, text, created=created)
 
 
 def _list_dir(args: dict) -> str:
