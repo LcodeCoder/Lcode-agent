@@ -23,13 +23,18 @@ from rich.table import Table
 from rich.text import Text
 from textual import work
 from textual.app import App, ComposeResult
-from textual.containers import VerticalScroll
+from textual.binding import Binding
+from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.message import Message
 from textual.reactive import reactive
 from textual.timer import Timer
 from textual.widget import Widget
-from textual.widgets import Collapsible, Footer, Input, Label, Static
+from textual.widgets import Button, Collapsible, Footer, Input, Label, Static
+from textual.worker import get_current_worker
 
-from ai.openai_protocol import ask_stream
+from ai.compress import prepare_context
+from ai.openai_protocol import ask_stream, fetch_model_limits
+from ai.store import Store
 
 # config.json 的路径:与 main.py 同目录
 CONFIG_PATH = Path(__file__).parent / "config.json"
@@ -421,6 +426,192 @@ class AgentTurn(Widget):
         ans.display = True
         ans.update(Text("(空回复)", style="dim"))
 
+    def show_interrupted(self, thinking: str, answer: str) -> None:
+        """Esc / Ctrl+C 打断后留下已到的字,并标明已打断。"""
+        self.query_one("#wait", Static).display = False
+        self.query_one("#who", Static).display = True
+        box = self.query_one("#thinking", Collapsible)
+        if thinking:
+            box.display = True
+            self._thinking_cache = thinking
+            self._set_thinking_title(0.0, 0)
+        else:
+            box.display = False
+        ans = self.query_one("#answer", Static)
+        ans.display = True
+        body = Text(no_wrap=False, overflow="fold")
+        if answer:
+            body.append(answer)
+            body.append("\n")
+        body.append("(已打断)", style="dim")
+        self._answer_cache = answer + "\n(已打断)"
+        ans.update(body)
+
+
+class QueueItem(Horizontal):
+    """输入框上方的一条排队稿:左边预览,右边编辑/发送图标。"""
+
+    DEFAULT_CSS = """
+    QueueItem {
+        width: 1fr;
+        height: 3;
+        layout: horizontal;
+        background: ansi_default;
+        border: round grey;
+        margin: 0 1 1 1;
+        padding: 0 0 0 1;
+        align: left middle;
+    }
+    QueueItem #q-text {
+        width: 1fr;
+        height: 1;
+        background: ansi_default;
+        text-wrap: nowrap;
+        overflow: hidden;
+        padding: 0 1 0 0;
+    }
+    QueueItem #q-input {
+        width: 1fr;
+        height: 1;
+        background: ansi_default;
+        border: none;
+        padding: 0 1 0 0;
+        margin: 0;
+    }
+    QueueItem #q-edit, QueueItem #q-send {
+        width: 3;
+        min-width: 3;
+        height: 3;
+        border: none;
+        background: ansi_default;
+        padding: 0;
+        margin: 0;
+    }
+    """
+
+    class Send(Message):
+        def __init__(self, ticket_id: int) -> None:
+            super().__init__()
+            self.ticket_id = ticket_id
+
+    class Edited(Message):
+        def __init__(self, ticket_id: int, text: str) -> None:
+            super().__init__()
+            self.ticket_id = ticket_id
+            self.text = text
+
+    def __init__(self, ticket_id: int, text: str, **kwargs) -> None:
+        super().__init__(**kwargs)
+        self.ticket_id = ticket_id
+        self._text = text
+
+    @property
+    def text(self) -> str:
+        return self._text
+
+    def compose(self) -> ComposeResult:
+        yield Static(self._text, id="q-text")
+        yield Button("✎", id="q-edit", compact=True, tooltip="编辑")
+        yield Button("➤", id="q-send", compact=True, tooltip="发送")
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        event.stop()
+        if event.button.id == "q-edit":
+            self._start_edit()
+        elif event.button.id == "q-send":
+            sender = getattr(self.app, "force_send_queued", None)
+            if callable(sender):
+                sender(self.ticket_id)
+
+    def _start_edit(self) -> None:
+        if self.query("#q-input"):
+            self.query_one("#q-input", Input).focus()
+            return
+        self.query_one("#q-text").display = False
+        field = Input(value=self._text, id="q-input")
+        self.mount(field, before=self.query_one("#q-edit"))
+        field.focus()
+
+    def _finish_edit(self, value: str) -> None:
+        text = value.strip() or self._text
+        self._text = text
+        label = self.query_one("#q-text", Static)
+        label.update(text)
+        label.display = True
+        if self.query("#q-input"):
+            self.query_one("#q-input").remove()
+        self.post_message(self.Edited(self.ticket_id, text))
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        if event.input.id != "q-input":
+            return
+        event.stop()
+        self._finish_edit(event.value)
+
+    def on_input_blurred(self, event: Input.Blurred) -> None:
+        if event.input.id != "q-input":
+            return
+        event.stop()
+        self._finish_edit(event.value)
+
+
+class QueueList(Vertical):
+    """输入框上方的排队弹窗列表,有几条就显示几条。"""
+
+    DEFAULT_CSS = """
+    QueueList {
+        width: 1fr;
+        height: auto;
+        background: ansi_default;
+        display: none;
+    }
+    """
+
+    def __init__(self, **kwargs) -> None:
+        super().__init__(**kwargs)
+        self._items: list[QueueItem] = []
+
+    def enqueue(self, ticket_id: int, text: str) -> None:
+        item = QueueItem(ticket_id, text)
+        self._items.append(item)
+        self.display = True
+        self.mount(item)
+
+    def _sync_display(self) -> None:
+        self.display = bool(self._items)
+
+    def take(self, ticket_id: int) -> str | None:
+        for i, item in enumerate(self._items):
+            if item.ticket_id == ticket_id:
+                text = item.text
+                self._items.pop(i)
+                item.remove()
+                self._sync_display()
+                return text
+        return None
+
+    def pop_front(self) -> str | None:
+        if not self._items:
+            return None
+        item = self._items.pop(0)
+        text = item.text
+        item.remove()
+        self._sync_display()
+        return text
+
+    def move_front(self, ticket_id: int) -> None:
+        idx = next(
+            (i for i, item in enumerate(self._items) if item.ticket_id == ticket_id),
+            -1,
+        )
+        if idx <= 0:
+            return
+        item = self._items.pop(idx)
+        self._items.insert(0, item)
+        others = [c for c in self.children if c is not item]
+        if others:
+            self.move_child(item, before=others[0])
+
 
 class AgentFooter(Footer):
     """底部栏:左边模型名和 token,右边仍是快捷键 / palette。"""
@@ -446,6 +637,11 @@ class AgentApp(App):
     # agent 版本号,来自 config.json,欢迎语里会显示
     VERSION = CONFIG.get("version", "0.0.0")
 
+    BINDINGS = [
+        Binding("escape", "interrupt", "打断", show=False, priority=True),
+        Binding("ctrl+c", "interrupt_or_quit", "打断", show=False, priority=True),
+    ]
+
     # 内联样式表。Textual 用 CSS 描述布局和外观。
     # 颜色用十六进制值或内置色名(grey/white 等)都可以。
     #
@@ -460,17 +656,22 @@ class AgentApp(App):
     Screen {
         background: ansi_default;
     }
-    Input {
-        dock: bottom;              /* 输入框钉在窗口底部 */
+    #composer {
+        dock: bottom;
+        height: auto;
+        background: ansi_default;
+        margin-bottom: 1;          /* 给底部 Footer 留一行 */
+    }
+    #prompt {
         background: ansi_default;
         padding: 0 1;              /* 覆盖默认 padding: 0 2,否则左右各空 2 格,透出黑底 */
-        margin-bottom: 1;          /* 给底部 Footer 留一行,否则会盖住输入框下边框 */
+        margin-bottom: 0;
         border-top: tall grey;     /* 上边框:灰色 */
         border-bottom: tall grey;  /* 下边框:灰色 */
         border-left: none;         /* 去掉左边竖线 */
         border-right: none;        /* 去掉右边竖线 */
     }
-    Input:focus {
+    #prompt:focus {
         background: ansi_default;
         background-tint: ansi_default;  /* 关掉默认的 $foreground 5% 着色,否则聚焦时又变成实心色块 */
         border-top: tall grey;     /* 聚焦时同样只留上下两条灰线 */
@@ -547,12 +748,20 @@ class AgentApp(App):
         self._active_turn: AgentTurn | None = None
         self._thinking_text = ""
         self._answer_text = ""
+        self._store = Store()
+        self._session_id = self._store.open_or_create()
+        self._ticket_seq = 0
+        self._busy = False
+        self._hold_queue = False
+        self._pending_prompt: str | None = None
 
     # compose() 返回界面上所有部件,从上到下、按 yield 顺序排列。
     # 部件可以带 id(如 id="output"),之后用 query_one("#output") 精准拿到它。
     def compose(self) -> ComposeResult:
         yield ChatLog(id="output")                                # 欢迎横幅在对话流里,往下滚就看不见
-        yield Input(placeholder="Ask the Lcode something, then Enter, bro.", id="prompt")  # 底部输入框
+        with Vertical(id="composer"):
+            yield QueueList(id="queue")
+            yield Input(placeholder="Ask the Lcode something, then Enter, bro.", id="prompt")
         yield AgentFooter()                                       # 底部:模型 + token,右边 palette
 
     # on_mount 在界面第一次渲染完成后调用,是初始化的好地方。
@@ -560,6 +769,39 @@ class AgentApp(App):
         # 把键盘焦点放到输入框上,这样打开就能直接打字
         self.query_one(Input).focus()
         self._refresh_footer_meta()
+        self._restore_history()
+        self._load_model_limits()
+
+    @work
+    async def _load_model_limits(self) -> None:
+        """按模型 context_length 的百分比自动 compact,和 Grok 一样。"""
+        info = await fetch_model_limits()
+        window = int(info.get("context_length") or info.get("input_budget") or 128_000)
+        try:
+            percent = int(CONFIG.get("autoCompactPercent") or 85)
+        except (TypeError, ValueError):
+            percent = 85
+        self._store.apply_window(window, percent)
+        self._refresh_footer_meta()
+
+    @work
+    async def _restore_history(self) -> None:
+        """把当前 session 里已有的对话挂回画面。"""
+        chat = self.query_one(ChatLog)
+        for msg in self._store.list_messages(self._session_id):
+            if msg.role == "user":
+                await chat.mount(UserTurn(msg.content))
+            elif msg.role == "assistant":
+                turn = AgentTurn()
+                await chat.mount(turn)
+                turn.show_stream(
+                    msg.thinking,
+                    msg.content,
+                    elapsed=0.0,
+                    out_tokens=_est_tokens(msg.thinking),
+                )
+                turn._thinking_cache = msg.thinking
+        self._stick_bottom()
 
     # 事件处理:方法名遵循 on_<部件类型>_<事件名> 的约定,Textual 会自动绑定。
     # Input.Submitted 表示用户在输入框按了回车。
@@ -568,20 +810,91 @@ class AgentApp(App):
         if not prompt:                        # 空输入直接忽略
             return
         event.input.value = ""                # 清空输入框,准备下一次输入
+        if self._is_generating():
+            self._enqueue(prompt)
+            return
         self._current_prompt = prompt
         self._begin_turn(prompt)
+
+    def _enqueue(self, text: str) -> None:
+        self._ticket_seq += 1
+        self.query_one(QueueList).enqueue(self._ticket_seq, text)
+
+    def _kickoff(self, text: str) -> None:
+        self._current_prompt = text
+        self._begin_turn(text)
+
+    def _send_next_queued(self) -> None:
+        if self._hold_queue or self._is_generating():
+            return
+        text = self.query_one(QueueList).pop_front()
+        if not text:
+            return
+        self._kickoff(text)
+
+    def force_send_queued(self, ticket_id: int) -> None:
+        """队列上点发送:打断当前回答,立刻发出这一条。"""
+        text = self.query_one(QueueList).take(ticket_id)
+        if not text:
+            return
+        if not self._is_generating():
+            self._hold_queue = False
+            self._pending_prompt = None
+            self._kickoff(text)
+            return
+        self._pending_prompt = text
+        self._hold_queue = True
+        self.action_interrupt()
+
+    def on_queue_item_send(self, event: QueueItem.Send) -> None:
+        event.stop()
+        self.force_send_queued(event.ticket_id)
+
+    def on_queue_item_edited(self, event: QueueItem.Edited) -> None:
+        event.stop()
+
+    def _is_generating(self) -> bool:
+        return (
+            self._busy
+            or self._waiting
+            or any(
+                worker.group == "agent" and worker.is_running for worker in self.workers
+            )
+        )
+
+    def action_interrupt(self) -> None:
+        """打断当前这一轮生成,不自动发队列里的下一条。"""
+        if not self._is_generating():
+            return
+        if self._pending_prompt is None:
+            self._hold_queue = True
+        self.workers.cancel_group(self, "agent")
+        self._waiting = False
+        self._stop_turn_timer()
+
+    def action_interrupt_or_quit(self) -> None:
+        """生成中 Ctrl+C 打断;空闲时沿用 Textual 的退出提示。"""
+        if self._is_generating():
+            self.action_interrupt()
+            return
+        self.action_help_quit()
 
     @work
     async def _begin_turn(self, prompt: str) -> None:
         """先挂好这一轮的气泡,再开等待动画和模型请求。"""
-        chat = self.query_one(ChatLog)
-        await chat.mount(UserTurn(prompt))
-        turn = AgentTurn()
-        await chat.mount(turn)
-        self._active_turn = turn
-        self._start_turn()
-        self._stick_bottom()
-        self.run_agent(prompt)
+        self._busy = True
+        try:
+            chat = self.query_one(ChatLog)
+            await chat.mount(UserTurn(prompt))
+            turn = AgentTurn()
+            await chat.mount(turn)
+            self._active_turn = turn
+            self._start_turn()
+            self._stick_bottom()
+            self.run_agent(prompt)
+        except Exception:
+            self._busy = False
+            raise
 
     # 等待时轮换这两句;点点自己滚,颜色来回亮暗,做出微微发光
     _WAIT_PHRASES = ("客官请稍等", "哎呀！马上就好", "这LLM太会偷懒了，稍等老板", "快马加鞭啊", "冲冲冲")
@@ -626,6 +939,7 @@ class AgentApp(App):
         self._wait_t0 = time.monotonic()
         self._live_in = _est_tokens(self._current_prompt)
         self._live_out = 0
+        # run_agent 里会按整段历史再估一遍 ↑
         self._refresh_footer_meta()
         self._tick_turn()
         self._wait_timer = self.set_interval(0.08, self._tick_turn)
@@ -655,6 +969,16 @@ class AgentApp(App):
     def _stick_bottom(self) -> None:
         self.query_one(ChatLog).scroll_end(animate=False)
 
+    def _fmt_tok(self, n: int) -> str:
+        n = max(0, int(n))
+        if n >= 1_000_000:
+            return f"{n / 1_000_000:.1f}m".replace(".0m", "m")
+        if n >= 10_000:
+            return f"{n // 1000}k"
+        if n >= 1000:
+            return f"{n / 1000:.1f}k".replace(".0k", "k")
+        return str(n)
+
     def _refresh_footer_meta(self) -> None:
         model = str(CONFIG.get("model") or "")
         inp = self._in_tokens()
@@ -665,7 +989,14 @@ class AgentApp(App):
         parts.append(f"↑ {inp}")
         parts.append(f"↓ {out}")
         parts.append(f"tot {inp + out}")
-        self.query_one(AgentFooter).meta = "  ".join(parts)
+        try:
+            used = self._store.context_tokens(self._session_id)
+        except Exception:
+            used = 0
+        window = int(getattr(self._store, "model_window", 0) or 0)
+        if window:
+            parts.append(f"{self._fmt_tok(used)}/{self._fmt_tok(window)}")
+        self.query_one(AgentFooter).meta = "  ·  ".join(parts)
 
     def _set_live_out(self, thinking: str, answer: str) -> None:
         est = _est_tokens(thinking) + _est_tokens(answer)
@@ -702,15 +1033,27 @@ class AgentApp(App):
         self._refresh_footer_meta()
 
     # @work 把方法放到后台跑,调模型这种慢请求不会冻住整个界面。
-    @work
+    @work(group="agent", exclusive=True)
     async def run_agent(self, prompt: str) -> None:
         turn = self._active_turn
         thinking = ""
         answer = ""
         err = ""
+        interrupted = False
+        self._store.add_message(self._session_id, "user", prompt)
+        self._store.set_title_if_empty(self._session_id, prompt)
+        messages = await prepare_context(self._store, self._session_id)
+        self._live_in = sum(_est_tokens(m["content"]) for m in messages)
+        self._refresh_footer_meta()
 
         try:
-            async for kind, payload in ask_stream(prompt):
+            async for kind, payload in ask_stream(messages):
+                try:
+                    if get_current_worker().is_cancelled:
+                        interrupted = True
+                        break
+                except Exception:
+                    pass
                 if kind == "usage":
                     self._apply_usage(payload)
                     continue
@@ -734,21 +1077,46 @@ class AgentApp(App):
                     self._stick_bottom()
                 # 把时间片还给 UI,否则缓冲区里积了一堆 delta 会一次刷完,看起来像卡住
                 await asyncio.sleep(0)
+        except asyncio.CancelledError:
+            interrupted = True
         except Exception as exc:
             err = str(exc)
         finally:
             self._waiting = False
+            self._busy = False
             self._stop_turn_timer()
             shown_out = self._live_out
             self._commit_live_usage()
 
         if turn is None:
+            if interrupted:
+                self._resume_after_interrupt()
+            elif not self._hold_queue:
+                self.call_after_refresh(self._send_next_queued)
+            return
+        if interrupted:
+            turn.show_interrupted(thinking, answer)
+            if answer.strip():
+                self._store.add_message(
+                    self._session_id,
+                    "assistant",
+                    answer.strip(),
+                    thinking=thinking,
+                )
+            self._stick_bottom()
+            self._resume_after_interrupt()
             return
         if err:
             turn.show_error(err)
         elif not thinking and not answer:
             turn.show_empty()
         else:
+            self._store.add_message(
+                self._session_id,
+                "assistant",
+                answer.strip(),
+                thinking=thinking,
+            )
             elapsed = time.monotonic() - self._wait_t0
             turn.show_stream(
                 thinking,
@@ -761,6 +1129,18 @@ class AgentApp(App):
             if thinking and not turn.query_one("#thinking", Collapsible).collapsed:
                 turn._flush_thinking()
         self._stick_bottom()
+        self._hold_queue = False
+        self.call_after_refresh(self._send_next_queued)
+
+    def _resume_after_interrupt(self) -> None:
+        """打断后:若是队列发送按钮触发的,只发那一条;Esc 则队列原样停住。"""
+        pending = self._pending_prompt
+        self._pending_prompt = None
+        if pending:
+            self._hold_queue = False
+            self.call_after_refresh(self._kickoff, pending)
+            return
+        self._hold_queue = True
 
 
 if __name__ == "__main__":

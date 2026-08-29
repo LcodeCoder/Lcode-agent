@@ -9,8 +9,8 @@
     requestType  completions = 旧协议, responses = 新协议
     model        用哪个模型
 
-TUI 用 ask_stream():每来一块就 yield ("thinking", 文本)、("answer", 文本)
-或 ("usage", 用量 dict)。
+TUI 用 ask_stream(messages):每来一块就 yield ("thinking", 文本)、("answer", 文本)
+或 ("usage", 用量 dict)。messages 是多轮 [{role, content}, ...]。
 本文件单独跑时还是用 ask(),打一句 ping 看通不通。
 """
 
@@ -41,6 +41,12 @@ MODEL = str(CONFIG.get("model") or "deepseek-v4-flash")
 # url 已经是 .../v1,这里只加后半段,不要再写 /v1
 COMPLETIONS_URL = BASE_URL + "/chat/completions"
 RESPONSES_URL = BASE_URL + "/responses"
+MODELS_URL = BASE_URL + "/models"
+
+# 拉 /models 失败时的输入预算,宁可偏小也不要按 100 万硬灌
+DEFAULT_INPUT_BUDGET = 128_000
+
+_model_limits_cache: dict | None = None
 
 
 def headers() -> dict:
@@ -48,6 +54,79 @@ def headers() -> dict:
         "Authorization": f"Bearer {API_KEY}",
         "Content-Type": "application/json",
     }
+
+
+def _positive_int(*values) -> int:
+    for value in values:
+        if value is None:
+            continue
+        try:
+            number = int(value)
+        except (TypeError, ValueError):
+            continue
+        if number > 0:
+            return number
+    return 0
+
+
+def input_budget(context_length: int, max_output: int = 0) -> int:
+    """上下文窗口减去输出预留,至少留 1/4 给输入。"""
+    if context_length <= 0:
+        return DEFAULT_INPUT_BUDGET
+    reserve = max_output if max_output > 0 else context_length // 4
+    reserve = min(reserve, context_length * 3 // 4)
+    return max(1024, context_length - reserve)
+
+
+async def fetch_model_limits(model: str | None = None) -> dict:
+    """GET /models,取出当前模型的 context_length / max_completion_tokens。"""
+    global _model_limits_cache
+    name = (model or MODEL).strip()
+    if _model_limits_cache and _model_limits_cache.get("id") == name:
+        return _model_limits_cache
+    info = {
+        "id": name,
+        "context_length": 0,
+        "max_output": 0,
+        "input_budget": DEFAULT_INPUT_BUDGET,
+    }
+    if not BASE_URL:
+        _model_limits_cache = info
+        return info
+    timeout = aiohttp.ClientTimeout(total=20)
+    try:
+        async with aiohttp.ClientSession(timeout=timeout, headers=headers()) as session:
+            async with session.get(MODELS_URL) as resp:
+                if resp.status != 200:
+                    _model_limits_cache = info
+                    return info
+                payload = await resp.json()
+    except Exception:
+        _model_limits_cache = info
+        return info
+    data = payload.get("data") if isinstance(payload, dict) else payload
+    if not isinstance(data, list):
+        data = []
+    hit = None
+    for item in data:
+        if isinstance(item, dict) and str(item.get("id") or "") == name:
+            hit = item
+            break
+    if hit:
+        info["context_length"] = _positive_int(
+            hit.get("context_length"),
+            hit.get("context_window"),
+            hit.get("max_model_len"),
+            hit.get("max_input_tokens"),
+        )
+        info["max_output"] = _positive_int(
+            hit.get("max_completion_tokens"),
+            hit.get("max_output_tokens"),
+            hit.get("max_tokens"),
+        )
+        info["input_budget"] = input_budget(info["context_length"], info["max_output"])
+    _model_limits_cache = info
+    return info
 
 
 def _extract_usage(obj: dict) -> dict | None:
@@ -132,11 +211,32 @@ async def _iter_sse(resp: aiohttp.ClientResponse):
                 continue
 
 
-async def stream_completions(session: aiohttp.ClientSession, prompt: str):
+def as_messages(prompt: str | list[dict]) -> list[dict]:
+    """单句或已有多轮,都收成 role+content 列表。"""
+    if isinstance(prompt, str):
+        text = prompt.strip()
+        return [{"role": "user", "content": text}] if text else []
+    out: list[dict] = []
+    for item in prompt:
+        role = str(item.get("role") or "")
+        content = str(item.get("content") or "").strip()
+        if role in ("user", "assistant", "system") and content:
+            out.append({"role": role, "content": content})
+    return out
+
+
+def _responses_input(messages: list[dict]):
+    """responses 单句仍走字符串,多轮走 [{role, content}, ...]。"""
+    if len(messages) == 1 and messages[0]["role"] == "user":
+        return messages[0]["content"]
+    return [{"role": m["role"], "content": m["content"]} for m in messages]
+
+
+async def stream_completions(session: aiohttp.ClientSession, messages: list[dict]):
     """旧协议流式:POST /chat/completions, stream=true。"""
     payload = {
         "model": MODEL,
-        "messages": [{"role": "user", "content": prompt}],
+        "messages": messages,
         "max_tokens": 4096,
         "stream": True,
         "stream_options": {"include_usage": True},
@@ -150,11 +250,11 @@ async def stream_completions(session: aiohttp.ClientSession, prompt: str):
                 yield kind, text
 
 
-async def stream_responses(session: aiohttp.ClientSession, prompt: str):
+async def stream_responses(session: aiohttp.ClientSession, messages: list[dict]):
     """新协议流式:POST /responses, stream=true。"""
     payload = {
         "model": MODEL,
-        "input": prompt,
+        "input": _responses_input(messages),
         "max_output_tokens": 4096,
         "stream": True,
     }
@@ -167,22 +267,25 @@ async def stream_responses(session: aiohttp.ClientSession, prompt: str):
                 yield kind, text
 
 
-async def ask_stream(prompt: str):
+async def ask_stream(prompt: str | list[dict]):
     """给 TUI 用:一块一块 yield thinking / answer / usage。"""
+    messages = as_messages(prompt)
+    if not messages:
+        return
     timeout = aiohttp.ClientTimeout(total=180)
     async with aiohttp.ClientSession(timeout=timeout, headers=headers()) as session:
         if REQUEST_TYPE == "responses":
             try:
-                async for piece in stream_responses(session, prompt):
+                async for piece in stream_responses(session, messages):
                     yield piece
                 return
             except RuntimeError:
                 pass
-        async for piece in stream_completions(session, prompt):
+        async for piece in stream_completions(session, messages):
             yield piece
 
 
-async def ask(prompt: str) -> str:
+async def ask(prompt: str | list[dict]) -> str:
     """非流式,给本文件单独测试用。思考和正文拼在一起。"""
     thinking = []
     answer = []

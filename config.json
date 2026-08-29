@@ -4,5 +4,6 @@
   "description": "一个基于 Textual 的终端 TUI agent",
   "url": "https://tokenrhythm.studio/v1",
   "requestType": "responses",
-  "model": "deepseek-v4-pro-0813"
+  "model": "deepseek-v4-pro-0813",
+  "autoCompactPercent": 85
 }

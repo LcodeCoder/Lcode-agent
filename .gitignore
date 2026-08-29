@@ -1,31 +1,4 @@
-# Python
-__pycache__/
-*.py[cod]
-*$py.class
-*.so
-.Python
-build/
-dist/
-*.egg-info/
-.eggs/
-
-# 虚拟环境
 .venv/
-venv/
-env/
-
-# 环境变量 / 密钥(以后放 API key 的 .env 绝不能提交)
-.env
-.env.*
-!.env.example
-
-# IDE
-.idea/
-.vscode/
-*.swp
-
-# 系统文件
-.DS_Store
-Thumbs.db
-
-# 注意:uv.lock 对「应用」来说应提交,这里故意不忽略。
+__pycache__/
+*.pyc
+.lcode/
