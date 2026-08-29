@@ -36,7 +36,13 @@ from textual.worker import get_current_worker
 from ai.compress import prepare_context
 from ai.openai_protocol import ask_stream, fetch_model_limits
 from ai.store import Store
-from ai.tools import execute_tool_async, openai_tools, tool_result_summary, tool_title
+from ai.tools import (
+    execute_tool_async,
+    openai_tools,
+    set_write_hook,
+    tool_result_summary,
+    tool_title,
+)
 
 # config.json 的路径:与 main.py 同目录
 CONFIG_PATH = Path(__file__).parent / "config.json"
@@ -838,6 +844,7 @@ SLASH_COMMANDS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
     ("/new", "新开一扇对话窗口，当前会话先收进栈里", ("/clear",)),
     ("/changewin", "打开窗口列表选择会话，也可跟 id", ("/win", "/change-win")),
     ("/zip", "手动压缩上下文，可加保留提示", ("/compact",)),
+    ("/history", "回退到某次提问前的代码和对话", ("/rewind", "/undo")),
 )
 
 
@@ -1045,6 +1052,189 @@ class SessionPicker(Vertical):
             self.post_message(self.Picked(sid))
 
 
+class HistoryPicker(Vertical):
+    """ /history 弹出的回退点,先选提问再选回退代码/对话。"""
+
+    class Picked(Message):
+        def __init__(self, checkpoint_id: str, action: str) -> None:
+            super().__init__()
+            self.checkpoint_id = checkpoint_id
+            self.action = action
+
+    DEFAULT_CSS = """
+    HistoryPicker {
+        width: 1fr;
+        height: auto;
+        max-height: 14;
+        background: ansi_default;
+        display: none;
+        padding: 0 1 1 1;
+        overflow-x: hidden;
+        overflow-y: auto;
+    }
+    HistoryPicker #hist-head {
+        width: 1fr;
+        height: 1;
+        background: ansi_default;
+        color: grey;
+        text-wrap: nowrap;
+        overflow: hidden;
+    }
+    HistoryPicker OptionList {
+        width: 1fr;
+        height: auto;
+        max-height: 12;
+        background: ansi_default;
+        color: grey;
+        border: none;
+        padding: 0;
+        overflow-x: hidden;
+    }
+    HistoryPicker OptionList:focus {
+        background: ansi_default;
+        background-tint: ansi_default;
+        border: none;
+    }
+    HistoryPicker OptionList > .option-list--option-highlighted {
+        color: #f5d90a;
+        background: ansi_default;
+        text-style: bold;
+    }
+    HistoryPicker OptionList:focus > .option-list--option-highlighted {
+        color: #f5d90a;
+        background: ansi_default;
+        text-style: bold;
+    }
+    HistoryPicker OptionList > .option-list--option-hover {
+        background: ansi_default;
+        color: #fff6b0;
+    }
+    """
+
+    def __init__(self, **kwargs) -> None:
+        super().__init__(**kwargs)
+        self._rows: list[dict] = []
+        self._phase = "turns"
+        self._current: dict | None = None
+
+    def compose(self) -> ComposeResult:
+        yield Static("选择回退点    ↑↓ 移动  回车  Esc取消", id="hist-head")
+        yield OptionList(id="hist-list", compact=True)
+
+    def _listing(self) -> OptionList:
+        return self.query_one("#hist-list", OptionList)
+
+    def _head(self) -> Static:
+        return self.query_one("#hist-head", Static)
+
+    def set_rows(self, rows: list[dict]) -> None:
+        self._rows = list(rows)
+        self._phase = "turns"
+        self._current = None
+        self._render_turns()
+        self.display = True
+
+    def hide(self) -> None:
+        self.display = False
+        self._phase = "turns"
+        self._current = None
+        self._rows = []
+        try:
+            self._listing().clear_options()
+        except Exception:
+            pass
+
+    def confirm(self) -> None:
+        try:
+            self._listing().action_select()
+        except Exception:
+            pass
+
+    def move(self, delta: int) -> None:
+        listing = self._listing()
+        if delta > 0:
+            listing.action_cursor_down()
+        elif delta < 0:
+            listing.action_cursor_up()
+
+    def back_or_close(self) -> bool:
+        """Esc:动作菜单退回列表,返回 True 表示已处理。"""
+        if self._phase == "actions":
+            self._render_turns()
+            return True
+        return False
+
+    def _render_turns(self) -> None:
+        self._phase = "turns"
+        self._current = None
+        self._head().update("选择回退点    ↑↓ 移动  回车  Esc取消")
+        options: list[Option] = []
+        for row in self._rows:
+            cid = str(row.get("id") or "")
+            if not cid:
+                continue
+            options.append(Option(_history_prompt(row), id=cid))
+        listing = self._listing()
+        if options:
+            listing.set_options(options)
+            listing.highlighted = 0
+        else:
+            listing.clear_options()
+
+    def _render_actions(self, row: dict) -> None:
+        self._phase = "actions"
+        self._current = row
+        title = str(row.get("title") or "这一轮")
+        if len(title) > 24:
+            title = title[:23] + "…"
+        self._head().update(f"回退到「{title}」之前    Esc返回")
+        dirty = int(row.get("later_files") or 0) > 0
+        options: list[Option] = []
+        if dirty:
+            options.append(Option("回退代码和对话", id="both"))
+            options.append(Option("只回退对话，代码不动", id="chat"))
+            options.append(Option(f"只回退代码（{row.get('later_files')} 个文件）", id="code"))
+        else:
+            options.append(Option("回退对话（这轮之后没有改文件）", id="chat"))
+        options.append(Option("取消", id="back"))
+        listing = self._listing()
+        listing.set_options(options)
+        listing.highlighted = 0
+
+    def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
+        event.stop()
+        oid = event.option_id or (event.option.id if event.option else "")
+        if not oid:
+            return
+        if self._phase == "turns":
+            hit = next((r for r in self._rows if r.get("id") == oid), None)
+            if hit:
+                self._render_actions(hit)
+            return
+        if oid == "back":
+            self._render_turns()
+            return
+        current = self._current
+        if not current:
+            return
+        self.post_message(self.Picked(str(current["id"]), oid))
+
+
+def _history_prompt(row: dict) -> Text:
+    line = Text()
+    title = " ".join(str(row.get("title") or "").split()) or "无标题"
+    if len(title) > 32:
+        title = title[:31] + "…"
+    line.append(title)
+    n = int(row.get("later_files") or 0)
+    if n:
+        line.append(f"  {n} 个文件", style="dim")
+    else:
+        line.append("  无改动", style="dim")
+    line.append(f"  {_rel_time(int(row.get('created_at') or 0))}", style="dim")
+    return line
+
+
 class AgentFooter(Footer):
     """底部栏:左边模型名和 token,右边仍是快捷键 / palette。"""
 
@@ -1174,6 +1364,14 @@ class AgentApp(App):
         display: none;
         padding: 0 1 1 1;
     }
+    HistoryPicker {
+        width: 1fr;
+        height: auto;
+        max-height: 14;
+        background: ansi_default;
+        display: none;
+        padding: 0 1 1 1;
+    }
     """
 
     def __init__(self, *args, **kwargs) -> None:
@@ -1199,6 +1397,9 @@ class AgentApp(App):
         self._hold_queue = False
         self._pending_prompt: str | None = None
         self._session_stack: list[str] = []
+        self._checkpoint_id: str | None = None
+        self._run_id = 0
+        self._writes_frozen = False
 
     # compose() 返回界面上所有部件,从上到下、按 yield 顺序排列。
     # 部件可以带 id(如 id="output"),之后用 query_one("#output") 精准拿到它。
@@ -1208,6 +1409,7 @@ class AgentApp(App):
             yield QueueList(id="queue")
             yield CommandHints(id="slash-hints")
             yield SessionPicker(id="win-picker")
+            yield HistoryPicker(id="hist-picker")
             yield Input(placeholder="Ask the Lcode something, then Enter, bro.", id="prompt")
         yield AgentFooter()                                       # 底部:模型 + token,右边 palette
 
@@ -1215,6 +1417,7 @@ class AgentApp(App):
     def on_mount(self) -> None:
         # 把键盘焦点放到输入框上,这样打开就能直接打字
         self.query_one(Input).focus()
+        set_write_hook(self._on_file_write)
         self._refresh_footer_meta()
         self._restore_history()
         self._load_model_limits()
@@ -1238,7 +1441,7 @@ class AgentApp(App):
         for msg in self._store.list_messages(self._session_id):
             if msg.role == "user":
                 await chat.mount(UserTurn(msg.content))
-            elif msg.role == "assistant":
+            elif msg.role == "assistant" and (msg.content.strip() or msg.thinking.strip()):
                 turn = AgentTurn()
                 await chat.mount(turn)
                 turn.show_stream(
@@ -1259,6 +1462,7 @@ class AgentApp(App):
         event.input.value = ""                # 清空输入框,准备下一次输入
         self._hide_slash_hints()
         self._hide_picker()
+        self._hide_hist()
         if prompt.startswith("/"):
             self._slash(prompt)
             return
@@ -1274,6 +1478,9 @@ class AgentApp(App):
         cmd = parts[0].lower()
         arg = parts[1] if len(parts) > 1 else ""
         if cmd in ("/new", "/clear"):
+            self._run_id += 1
+            self._writes_frozen = True
+            self._checkpoint_id = None
             if self._is_generating():
                 self.action_interrupt()
             self._session_stack.append(self._session_id)
@@ -1302,7 +1509,14 @@ class AgentApp(App):
             await self._note(f"压缩完成，当前带上约 {fmt_tok(used)} token。")
             self._refresh_footer_meta()
             return
-        await self._note("未知命令。可用: /new  /changewin  /zip")
+        if cmd in ("/history", "/rewind", "/undo"):
+            rows = self._store.list_checkpoints(self._session_id)
+            if not rows:
+                await self._note("还没有可回退的提问。发一条消息后才会有快照。")
+                return
+            self._show_history_picker(rows)
+            return
+        await self._note("未知命令。可用: /new  /changewin  /zip  /history")
 
     async def _note(self, text: str) -> None:
         chat = self.query_one(ChatLog)
@@ -1318,7 +1532,7 @@ class AgentApp(App):
         for msg in self._store.list_messages(self._session_id):
             if msg.role == "user":
                 await chat.mount(UserTurn(msg.content))
-            elif msg.role == "assistant":
+            elif msg.role == "assistant" and (msg.content.strip() or msg.thinking.strip()):
                 turn = AgentTurn()
                 await chat.mount(turn)
                 turn.show_stream(
@@ -1417,6 +1631,43 @@ class AgentApp(App):
             except Exception:
                 pass
 
+    def _hist(self) -> HistoryPicker:
+        return self.query_one("#hist-picker", HistoryPicker)
+
+    def _hist_open(self) -> bool:
+        try:
+            return bool(self._hist().display)
+        except Exception:
+            return False
+
+    def _hide_hist(self, *, focus_input: bool = False) -> None:
+        try:
+            self._hist().hide()
+        except Exception:
+            pass
+        if focus_input:
+            try:
+                self.query_one("#prompt", Input).focus()
+            except Exception:
+                pass
+
+    def _show_history_picker(self, rows: list[dict]) -> None:
+        self._hide_slash_hints()
+        self._hide_picker()
+        picker = self._hist()
+        picker.set_rows(rows)
+        try:
+            self.set_focus(picker.query_one("#hist-list", OptionList))
+        except Exception:
+            pass
+
+    def _on_file_write(self, path: Path) -> None:
+        if self._writes_frozen:
+            raise RuntimeError("已回退,未写入")
+        cid = self._checkpoint_id
+        if cid:
+            self._store.snapshot_file(cid, path)
+
     def _show_session_picker(self, rows: list[dict]) -> None:
         self._hide_slash_hints()
         preferred = self._session_stack[-1] if self._session_stack else ""
@@ -1460,6 +1711,9 @@ class AgentApp(App):
             except Exception:
                 pass
             return
+        self._run_id += 1
+        self._writes_frozen = True
+        self._checkpoint_id = None
         if self._is_generating():
             self.action_interrupt()
         self._session_stack.append(self._session_id)
@@ -1487,23 +1741,86 @@ class AgentApp(App):
         self._hide_picker()
         self.run_worker(self._switch_window(event.session_id))
 
+    def on_history_picker_picked(self, event: HistoryPicker.Picked) -> None:
+        event.stop()
+        self._hide_hist()
+        self.run_worker(self._apply_history(event.checkpoint_id, event.action))
+
+    async def _apply_history(self, checkpoint_id: str, action: str) -> None:
+        rows = self._store.list_checkpoints(self._session_id)
+        hit = next((r for r in rows if r.get("id") == checkpoint_id), None)
+        if not hit:
+            await self._note("找不到这个快照。")
+            return
+        self._run_id += 1
+        self._writes_frozen = True
+        self._checkpoint_id = None
+        if self._is_generating():
+            self.action_interrupt()
+        prompt = str(hit.get("title") or "")
+        for msg in self._store.list_messages(self._session_id):
+            if msg.id == int(hit["message_id"]) and msg.role == "user":
+                prompt = msg.content
+                break
+        files: list[str] = []
+        try:
+            if action in ("both", "code"):
+                files = self._store.restore_files(self._session_id, checkpoint_id)
+            if action in ("both", "chat"):
+                self._store.truncate_from_message(
+                    self._session_id, int(hit["message_id"])
+                )
+                await self._reload_session_view()
+            elif action == "code":
+                self._store.drop_checkpoints_after(
+                    self._session_id, int(hit["message_id"]), include=False
+                )
+        except Exception as exc:
+            await self._note(f"回退失败: {exc}")
+            return
+        bits = []
+        if action in ("both", "chat"):
+            bits.append("对话")
+        if action in ("both", "code"):
+            bits.append("代码")
+        extra = f"，还原 {len(files)} 个文件" if files else ""
+        await self._note(f"已回退{'和'.join(bits)}到这一问之前{extra}。")
+        self._refresh_footer_meta()
+        try:
+            field = self.query_one("#prompt", Input)
+            if action in ("both", "chat") and prompt:
+                field.value = prompt
+                field.cursor_position = len(prompt)
+            field.focus()
+        except Exception:
+            pass
+
     def on_input_changed(self, event: Input.Changed) -> None:
         if event.input.id != "prompt":
             return
-        if self._picker_open() and event.value.strip():
-            self._hide_picker()
+        if event.value.strip():
+            if self._picker_open():
+                self._hide_picker()
+            if self._hist_open():
+                self._hide_hist()
         self._refresh_slash_hints(event.value)
 
     def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
         if action == "confirm_overlay":
-            return self._picker_open()
+            return self._picker_open() or self._hist_open()
         return True
 
     def action_confirm_overlay(self) -> None:
+        if self._hist_open():
+            self._hist().confirm()
+            return
         if self._picker_open():
             self._picker().confirm()
 
     def action_slash_complete(self) -> None:
+        if self._hist_open():
+            self._hist().confirm()
+            return
         if self._picker_open():
             self._picker().confirm()
             return
@@ -1518,6 +1835,9 @@ class AgentApp(App):
         self._refresh_slash_hints(prompt.value)
 
     def action_slash_next(self) -> None:
+        if self._hist_open():
+            self._hist().move(1)
+            return
         if self._picker_open():
             self._picker().move(1)
             return
@@ -1525,6 +1845,9 @@ class AgentApp(App):
             self._slash_menu().move(1)
 
     def action_slash_prev(self) -> None:
+        if self._hist_open():
+            self._hist().move(-1)
+            return
         if self._picker_open():
             self._picker().move(-1)
             return
@@ -1533,6 +1856,15 @@ class AgentApp(App):
 
     def action_interrupt(self) -> None:
         """打断当前这一轮生成,不自动发队列里的下一条。"""
+        if self._hist_open():
+            if self._hist().back_or_close():
+                try:
+                    self.set_focus(self._hist().query_one("#hist-list", OptionList))
+                except Exception:
+                    pass
+                return
+            self._hide_hist(focus_input=True)
+            return
         if self._picker_open():
             self._hide_picker(focus_input=True)
             return
@@ -1549,6 +1881,10 @@ class AgentApp(App):
 
     def action_interrupt_or_quit(self) -> None:
         """生成中 Ctrl+C 打断;空闲时沿用 Textual 的退出提示。"""
+        if self._hist_open():
+            if not self._hist().back_or_close():
+                self._hide_hist(focus_input=True)
+            return
         if self._picker_open():
             self._hide_picker(focus_input=True)
             return
@@ -1729,8 +2065,13 @@ class AgentApp(App):
         answer = ""
         err = ""
         interrupted = False
-        self._store.add_message(self._session_id, "user", prompt)
+        run_id = self._run_id
+        self._writes_frozen = False
+        user_id = self._store.add_message(self._session_id, "user", prompt)
         self._store.set_title_if_empty(self._session_id, prompt)
+        self._checkpoint_id = self._store.open_checkpoint(
+            self._session_id, user_id, prompt
+        )
         history = await prepare_context(self._store, self._session_id)
         working: list[dict] = [{"role": "system", "content": _system_prompt()}]
         working.extend(history)
@@ -1774,28 +2115,34 @@ class AgentApp(App):
                         )
                         self._stick_bottom()
                     await asyncio.sleep(0)
-                if interrupted:
+                if interrupted or run_id != self._run_id:
+                    interrupted = True
                     break
                 if not calls:
                     answer = round_answer
                     break
-                assistant_msg: dict = {
-                    "role": "assistant",
-                    "tool_calls": [
-                        {
-                            "id": c.get("id") or f"call_{i}",
-                            "type": "function",
-                            "function": {
-                                "name": c.get("name") or "",
-                                "arguments": c.get("arguments") or "{}",
-                            },
-                        }
-                        for i, c in enumerate(calls)
-                    ],
-                }
+                tool_calls = [
+                    {
+                        "id": c.get("id") or f"call_{i}",
+                        "type": "function",
+                        "function": {
+                            "name": c.get("name") or "",
+                            "arguments": c.get("arguments") or "{}",
+                        },
+                    }
+                    for i, c in enumerate(calls)
+                ]
+                assistant_msg: dict = {"role": "assistant", "tool_calls": tool_calls}
                 if round_answer:
                     assistant_msg["content"] = round_answer
                 working.append(assistant_msg)
+                if run_id == self._run_id:
+                    self._store.add_message(
+                        self._session_id,
+                        "assistant",
+                        (round_answer or "").strip(),
+                        meta={"tool_calls": tool_calls},
+                    )
                 for call in calls:
                     name = str(call.get("name") or "")
                     raw_args = call.get("arguments") or "{}"
@@ -1823,13 +2170,22 @@ class AgentApp(App):
                     if card is not None:
                         card.finish(name, result)
                         self._stick_bottom()
-                    working.append(
-                        {
-                            "role": "tool",
-                            "tool_call_id": call.get("id") or "",
-                            "content": result,
-                        }
-                    )
+                    tool_msg = {
+                        "role": "tool",
+                        "tool_call_id": call.get("id") or "",
+                        "content": result,
+                    }
+                    working.append(tool_msg)
+                    if run_id == self._run_id:
+                        self._store.add_message(
+                            self._session_id,
+                            "tool",
+                            result,
+                            meta={
+                                "tool_call_id": call.get("id") or "",
+                                "name": name,
+                            },
+                        )
                     self._sync_live_in(working)
                     await asyncio.sleep(0)
         except asyncio.CancelledError:
@@ -1842,7 +2198,10 @@ class AgentApp(App):
             self._stop_turn_timer()
             shown_out = self._live_out
             self._commit_live_usage()
+            self._checkpoint_id = None
 
+        if run_id != self._run_id:
+            return
         if turn is None:
             if interrupted:
                 self._resume_after_interrupt()
@@ -1851,7 +2210,7 @@ class AgentApp(App):
             return
         if interrupted:
             turn.show_interrupted(thinking, answer)
-            if answer.strip():
+            if answer.strip() and run_id == self._run_id:
                 self._store.add_message(
                     self._session_id,
                     "assistant",

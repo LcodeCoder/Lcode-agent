@@ -36,7 +36,12 @@ def extractive_summary(old_summary: str, prefix: list, limit: int = 8000) -> str
         content = " ".join(str(content).split())
         if not content:
             continue
-        who = "用户" if role == "user" else "助手"
+        if role == "user":
+            who = "用户"
+        elif role == "tool":
+            who = "工具"
+        else:
+            who = "助手"
         line = _clip(f"{who}: {content}", 160)
         parts.append(line)
     return _clip("\n".join(parts), limit)

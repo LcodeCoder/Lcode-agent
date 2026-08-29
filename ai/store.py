@@ -1,11 +1,14 @@
 """SQLite 会话存储:多轮上下文的真相来源。
 
 库文件默认在 ~/.lcode/lcode.db,不进仓库。
-发给模型的只有 user/assistant 的 content,thinking 只给界面看。
+思考只给界面看。发给模型的是摘要 + 近文,含工具调用和结果。
+改文件前打快照,/history 可回退项目。
 """
 
 from __future__ import annotations
 
+import hashlib
+import json
 import sqlite3
 import time
 import uuid
@@ -38,6 +41,10 @@ def _est_tokens(text: str) -> int:
     return cjk + (other + 3) // 4
 
 
+CHECKPOINT_KEEP = 100
+SNAPSHOT_MAX_BYTES = 2_000_000
+
+
 @dataclass(frozen=True)
 class Message:
     id: int
@@ -47,6 +54,7 @@ class Message:
     thinking: str
     created_at: int
     project_path: str = ""
+    meta: str = ""
 
 
 class Store:
@@ -107,6 +115,27 @@ class Store:
             );
             CREATE INDEX IF NOT EXISTS idx_message_session
               ON message(session_id, id);
+            CREATE TABLE IF NOT EXISTS checkpoint (
+              id         TEXT PRIMARY KEY,
+              session_id TEXT NOT NULL,
+              message_id INTEGER NOT NULL,
+              created_at INTEGER NOT NULL,
+              title      TEXT NOT NULL DEFAULT '',
+              FOREIGN KEY (session_id) REFERENCES session(id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_checkpoint_session
+              ON checkpoint(session_id, message_id);
+            CREATE TABLE IF NOT EXISTS snapshot_file (
+              checkpoint_id TEXT NOT NULL,
+              relpath       TEXT NOT NULL,
+              existed       INTEGER NOT NULL,
+              blob_id       TEXT,
+              PRIMARY KEY (checkpoint_id, relpath)
+            );
+            CREATE TABLE IF NOT EXISTS snapshot_blob (
+              id      TEXT PRIMARY KEY,
+              content BLOB NOT NULL
+            );
             """
         )
         cols = {
@@ -132,6 +161,10 @@ class Store:
         if "project_path" not in msg_cols:
             self._conn.execute(
                 "ALTER TABLE message ADD COLUMN project_path TEXT NOT NULL DEFAULT ''"
+            )
+        if "meta" not in msg_cols:
+            self._conn.execute(
+                "ALTER TABLE message ADD COLUMN meta TEXT NOT NULL DEFAULT ''"
             )
         self._conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_session_project ON session(project_path, updated_at)"
@@ -281,15 +314,21 @@ class Store:
         role: str,
         content: str,
         thinking: str = "",
+        meta: str | dict | None = "",
     ) -> int:
         now = int(time.time())
         path = self._project_path or current_project_path()
+        if isinstance(meta, dict):
+            packed = json.dumps(meta, ensure_ascii=False)
+        else:
+            packed = str(meta or "")
         cur = self._conn.execute(
             """
-            INSERT INTO message (session_id, role, content, thinking, created_at, project_path)
-            VALUES (?, ?, ?, ?, ?, ?)
+            INSERT INTO message
+              (session_id, role, content, thinking, created_at, project_path, meta)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
             """,
-            (session_id, role, content, thinking, now, path),
+            (session_id, role, content, thinking, now, path, packed),
         )
         self._conn.execute(
             "UPDATE session SET updated_at=? WHERE id=?",
@@ -305,6 +344,7 @@ class Store:
             thinking=thinking,
             created_at=now,
             project_path=path,
+            meta=packed,
         )
         if session_id == self._session_id:
             self._messages.append(msg)
@@ -313,7 +353,7 @@ class Store:
     def _fetch_messages(self, session_id: str) -> list[Message]:
         rows = self._conn.execute(
             """
-            SELECT id, session_id, role, content, thinking, created_at, project_path
+            SELECT id, session_id, role, content, thinking, created_at, project_path, meta
             FROM message
             WHERE session_id=?
             ORDER BY id
@@ -329,6 +369,7 @@ class Store:
                 thinking=str(r["thinking"]),
                 created_at=int(r["created_at"]),
                 project_path=str(r["project_path"] or ""),
+                meta=str(r["meta"] or ""),
             )
             for r in rows
         ]
@@ -353,8 +394,8 @@ class Store:
             m
             for m in rows
             if m.id > until
-            and m.role in ("user", "assistant")
-            and m.content.strip()
+            and m.role in ("user", "assistant", "tool")
+            and (m.content.strip() or _meta_dict(m.meta).get("tool_calls"))
         ]
 
     def _until_of(self, session_id: str) -> int:
@@ -384,11 +425,13 @@ class Store:
             {"role": "assistant", "content": "已记住摘要，会在此基础上继续。"},
         ]
 
-    def context_for_model(self, session_id: str) -> list[dict[str, str]]:
-        """给接口用:摘要 + 未折进摘要的原文。磁盘全文仍在,这里只组请求。"""
-        msgs = self.summary_messages(session_id)
+    def context_for_model(self, session_id: str) -> list[dict]:
+        """给接口用:摘要 + 未折进摘要的原文(含工具)。磁盘全文仍在,这里只组请求。"""
+        msgs: list[dict] = self.summary_messages(session_id)
         for row in self.live_messages(session_id):
-            msgs.append({"role": row.role, "content": row.content.strip()})
+            item = _message_to_payload(row)
+            if item:
+                msgs.append(item)
         return msgs
 
     def context_tokens(self, session_id: str) -> int:
@@ -405,7 +448,8 @@ class Store:
         if not live:
             return [], []
         if force and len(live) > 2:
-            return live[:-2], live[-2:]
+            prefix, tail = live[:-2], live[-2:]
+            return _align_tool_tail(live, prefix, tail)
         tail_budget = self.context_limit - self.summary_budget()
         if tail_budget < 32:
             tail_budget = max(32, self.context_limit // 2)
@@ -422,7 +466,7 @@ class Store:
             tail = live[-1:]
         keep = {m.id for m in tail}
         prefix = [m for m in live if m.id not in keep]
-        return prefix, tail
+        return _align_tool_tail(live, prefix, tail)
 
     def apply_summary(self, session_id: str, summary: str, until_id: int) -> None:
         now = int(time.time())
@@ -439,6 +483,291 @@ class Store:
             self._summary = summary
             self._summarized_until = until_id
 
+    def _root(self) -> Path:
+        return Path(self._project_path or current_project_path()).resolve()
 
-def tokens_of(msgs: list[dict[str, str]]) -> int:
-    return sum(_est_tokens(m.get("content") or "") for m in msgs)
+    def open_checkpoint(self, session_id: str, message_id: int, title: str) -> str:
+        cid = uuid.uuid4().hex
+        now = int(time.time())
+        label = " ".join((title or "").strip().split())[:40]
+        self._conn.execute(
+            """
+            INSERT INTO checkpoint (id, session_id, message_id, created_at, title)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (cid, session_id, message_id, now, label),
+        )
+        self._conn.commit()
+        self._prune_checkpoints(session_id)
+        return cid
+
+    def snapshot_file(self, checkpoint_id: str, path: Path) -> None:
+        if not checkpoint_id:
+            return
+        root = self._root()
+        try:
+            resolved = path.resolve()
+            rel = str(resolved.relative_to(root)).replace("\\", "/")
+        except ValueError:
+            return
+        hit = self._conn.execute(
+            """
+            SELECT 1 FROM snapshot_file
+            WHERE checkpoint_id=? AND relpath=?
+            """,
+            (checkpoint_id, rel),
+        ).fetchone()
+        if hit:
+            return
+        existed = 1 if resolved.is_file() else 0
+        blob_id = None
+        if existed:
+            try:
+                data = resolved.read_bytes()
+            except OSError:
+                return
+            if len(data) > SNAPSHOT_MAX_BYTES:
+                return
+            blob_id = hashlib.sha256(data).hexdigest()
+            self._conn.execute(
+                "INSERT OR IGNORE INTO snapshot_blob (id, content) VALUES (?, ?)",
+                (blob_id, data),
+            )
+        self._conn.execute(
+            """
+            INSERT INTO snapshot_file (checkpoint_id, relpath, existed, blob_id)
+            VALUES (?, ?, ?, ?)
+            """,
+            (checkpoint_id, rel, existed, blob_id),
+        )
+        self._conn.commit()
+
+    def list_checkpoints(self, session_id: str) -> list[dict]:
+        rows = self._conn.execute(
+            """
+            SELECT c.id, c.message_id, c.created_at, c.title,
+                   (SELECT COUNT(*) FROM snapshot_file s WHERE s.checkpoint_id=c.id) AS n
+            FROM checkpoint c
+            WHERE c.session_id=?
+            ORDER BY c.message_id DESC, c.created_at DESC
+            """,
+            (session_id,),
+        ).fetchall()
+        out = []
+        later_files = 0
+        for r in rows:
+            n = int(r["n"] or 0)
+            item = {
+                "id": str(r["id"]),
+                "message_id": int(r["message_id"]),
+                "created_at": int(r["created_at"] or 0),
+                "title": str(r["title"] or ""),
+                "n": n,
+                "later_files": later_files + n,
+            }
+            later_files += n
+            out.append(item)
+        return out
+
+    def restore_files(self, session_id: str, checkpoint_id: str) -> list[str]:
+        target = self._conn.execute(
+            "SELECT id, message_id FROM checkpoint WHERE id=? AND session_id=?",
+            (checkpoint_id, session_id),
+        ).fetchone()
+        if not target:
+            raise ValueError("找不到这个快照")
+        cut = int(target["message_id"])
+        cps = self._conn.execute(
+            """
+            SELECT id FROM checkpoint
+            WHERE session_id=? AND message_id>=?
+            ORDER BY message_id DESC, created_at DESC
+            """,
+            (session_id, cut),
+        ).fetchall()
+        changed: list[str] = []
+        root = self._root()
+        for cp in cps:
+            files = self._conn.execute(
+                """
+                SELECT relpath, existed, blob_id FROM snapshot_file
+                WHERE checkpoint_id=?
+                """,
+                (str(cp["id"]),),
+            ).fetchall()
+            for f in files:
+                rel = str(f["relpath"])
+                dest = (root / rel).resolve()
+                try:
+                    dest.relative_to(root)
+                except ValueError:
+                    continue
+                if int(f["existed"] or 0) == 0:
+                    if dest.is_file():
+                        dest.unlink()
+                        changed.append(rel)
+                    continue
+                blob_id = f["blob_id"]
+                if not blob_id:
+                    continue
+                blob = self._conn.execute(
+                    "SELECT content FROM snapshot_blob WHERE id=?",
+                    (blob_id,),
+                ).fetchone()
+                if not blob:
+                    continue
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_bytes(blob["content"])
+                changed.append(rel)
+        seen: list[str] = []
+        for rel in changed:
+            if rel not in seen:
+                seen.append(rel)
+        return seen
+
+    def drop_checkpoints_after(
+        self, session_id: str, message_id: int, *, include: bool = False
+    ) -> None:
+        if include:
+            rows = self._conn.execute(
+                "SELECT id FROM checkpoint WHERE session_id=? AND message_id>=?",
+                (session_id, message_id),
+            ).fetchall()
+        else:
+            rows = self._conn.execute(
+                "SELECT id FROM checkpoint WHERE session_id=? AND message_id>?",
+                (session_id, message_id),
+            ).fetchall()
+        ids = [str(r["id"]) for r in rows]
+        for cid in ids:
+            self._conn.execute(
+                "DELETE FROM snapshot_file WHERE checkpoint_id=?", (cid,)
+            )
+            self._conn.execute("DELETE FROM checkpoint WHERE id=?", (cid,))
+        self._gc_blobs()
+        self._conn.commit()
+
+    def truncate_from_message(self, session_id: str, message_id: int) -> None:
+        self._conn.execute(
+            "DELETE FROM message WHERE session_id=? AND id>=?",
+            (session_id, message_id),
+        )
+        until = self._until_of(session_id)
+        if until >= message_id:
+            self._conn.execute(
+                """
+                UPDATE session
+                SET summary='', summarized_until=0, updated_at=?
+                WHERE id=?
+                """,
+                (int(time.time()), session_id),
+            )
+            if session_id == self._session_id:
+                self._summary = ""
+                self._summarized_until = 0
+        self.drop_checkpoints_after(session_id, message_id, include=True)
+        if session_id == self._session_id:
+            self._messages = [m for m in self._messages if m.id < message_id]
+        self._conn.commit()
+
+    def _prune_checkpoints(self, session_id: str) -> None:
+        rows = self._conn.execute(
+            """
+            SELECT id FROM checkpoint
+            WHERE session_id=?
+            ORDER BY message_id DESC, created_at DESC
+            """,
+            (session_id,),
+        ).fetchall()
+        extra = [str(r["id"]) for r in rows[CHECKPOINT_KEEP:]]
+        for cid in extra:
+            self._conn.execute(
+                "DELETE FROM snapshot_file WHERE checkpoint_id=?", (cid,)
+            )
+            self._conn.execute("DELETE FROM checkpoint WHERE id=?", (cid,))
+        if extra:
+            self._gc_blobs()
+            self._conn.commit()
+
+    def _gc_blobs(self) -> None:
+        self._conn.execute(
+            """
+            DELETE FROM snapshot_blob
+            WHERE id NOT IN (
+              SELECT blob_id FROM snapshot_file WHERE blob_id IS NOT NULL
+            )
+            """
+        )
+
+
+def _align_tool_tail(
+    live: list[Message], prefix: list[Message], tail: list[Message]
+) -> tuple[list[Message], list[Message]]:
+    """尾巴不要从孤立的 tool 结果起头,把对应的 assistant tool_calls 拉回来。"""
+    if not tail:
+        return prefix, tail
+    by_id = {m.id: i for i, m in enumerate(live)}
+    keep = {m.id for m in tail}
+    while tail and tail[0].role == "tool":
+        idx = by_id.get(tail[0].id)
+        if idx is None or idx <= 0:
+            break
+        prev = live[idx - 1]
+        if prev.id in keep:
+            break
+        tail.insert(0, prev)
+        keep.add(prev.id)
+    prefix = [m for m in live if m.id not in keep]
+    return prefix, tail
+
+
+def _meta_dict(raw: str) -> dict:
+    if not raw:
+        return {}
+    try:
+        data = json.loads(raw)
+    except (TypeError, json.JSONDecodeError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _message_to_payload(row: Message) -> dict | None:
+    meta = _meta_dict(row.meta)
+    if row.role == "tool":
+        item = {
+            "role": "tool",
+            "content": row.content or "",
+            "tool_call_id": str(meta.get("tool_call_id") or ""),
+        }
+        name = str(meta.get("name") or "")
+        if name:
+            item["name"] = name
+        return item
+    if row.role == "assistant":
+        item: dict = {"role": "assistant"}
+        text = (row.content or "").strip()
+        calls = meta.get("tool_calls")
+        if text:
+            item["content"] = text
+        if calls:
+            item["tool_calls"] = calls
+        if "content" not in item and not calls:
+            return None
+        return item
+    text = (row.content or "").strip()
+    if not text:
+        return None
+    return {"role": row.role, "content": text}
+
+
+def tokens_of(msgs: list[dict]) -> int:
+    total = 0
+    for msg in msgs:
+        total += _est_tokens(str(msg.get("content") or ""))
+        calls = msg.get("tool_calls")
+        if calls:
+            try:
+                total += _est_tokens(json.dumps(calls, ensure_ascii=False))
+            except (TypeError, ValueError):
+                pass
+    return total

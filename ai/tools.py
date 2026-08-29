@@ -16,6 +16,23 @@ import aiohttp
 
 ROOT = Path.cwd().resolve()
 _SKIP_DIR = {".git", "__pycache__", ".venv", "node_modules", ".lcode"}
+_before_write = None
+
+
+def set_write_hook(fn) -> None:
+    """改文件前打快照。fn(path: Path) -> None。"""
+    global _before_write
+    _before_write = fn
+
+
+def _note_write(path: Path) -> None:
+    hook = _before_write
+    if hook is None:
+        return
+    try:
+        hook(path)
+    except Exception:
+        pass
 
 
 def _safe_path(raw: str) -> Path:
@@ -473,6 +490,7 @@ def _search_replace(args: dict) -> str:
     preview = format_replace_result(
         path, text, old, new, count=count, replace_all=replace_all
     )
+    _note_write(path)
     if replace_all:
         path.write_text(text.replace(old, new), encoding="utf-8")
     else:
