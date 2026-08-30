@@ -8,14 +8,27 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 from pathlib import Path
 
 HOME_DIR = Path.home() / ".lcode"
 SECRETS_PATH = HOME_DIR / "secrets.json"
 SETTINGS_PATH = HOME_DIR / "settings.json"
 PROJECT_CONFIG = Path(__file__).parent.parent / "config.json"
+# 打包成 exe 后,项目里的 config.json 是只读默认值;用户改动落到这里
+USER_CONFIG = HOME_DIR / "config.json"
 
 _runtime: dict | None = None
+
+
+def _is_frozen() -> bool:
+    """PyInstaller / cx_Freeze 打包后为 True。"""
+    return bool(getattr(sys, "frozen", False))
+
+
+def _writable_config_path() -> Path:
+    """模型这类用户改动写哪里:开发态写项目 config.json,打包态写 ~/.lcode。"""
+    return USER_CONFIG if _is_frozen() else PROJECT_CONFIG
 
 
 def _read_json(path: Path) -> dict:
@@ -85,9 +98,15 @@ def _migrate_key_from_git(secrets: dict) -> dict:
 
 
 def load_runtime() -> dict:
-    """合并项目配置 + 本地密钥 + 权限设置。apiKey 只留在内存里。"""
+    """合并项目配置 + 用户覆盖 + 本地密钥 + 权限设置。apiKey 只留在内存里。
+
+    读取顺序:项目 config.json(默认值) ← ~/.lcode/config.json(打包后用户的改动覆盖)。
+    """
     global _runtime
     project = _read_json(PROJECT_CONFIG)
+    user = _read_json(USER_CONFIG)
+    if user:
+        project = {**project, **user}
     secrets = _read_json(SECRETS_PATH)
     settings = _read_json(SETTINGS_PATH)
     project, secrets, stripped = _migrate_key_from_project(project, secrets)
@@ -132,10 +151,14 @@ def save_permission_mode(mode: str) -> str:
 
 
 def save_project_config(fields: dict) -> dict:
-    """把少量字段(如 model)写回项目 config.json,并同步进运行时。"""
-    project = _read_json(PROJECT_CONFIG)
-    project.update(fields)
-    _write_json(PROJECT_CONFIG, project)
+    """把少量字段(如 model)写回配置文件,并同步进运行时。
+
+    开发态写项目 config.json;打包态写 ~/.lcode/config.json(exe 旁边未必可写)。
+    """
+    target = _writable_config_path()
+    base = _read_json(target)
+    base.update(fields)
+    _write_json(target, base)
     runtime = get_runtime()
     runtime.update(fields)
     return runtime
