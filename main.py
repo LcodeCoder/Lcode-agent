@@ -375,6 +375,8 @@ _RIB_LIT = "#d4a01a"
 
 # 灯笼结构行号:颜色和摆动逻辑按段处理
 _LANTERN_W = 27
+# 渲染时每行统一补到这个宽度:尾巴左右摆不改变列宽,右边的文字栏才不会跟着晃
+_L_PAD_W = 31
 _L_HANGER = (0, 1)
 _L_CAP = (2, 3)
 _L_TRIM = (4, 17)
@@ -428,18 +430,17 @@ def _lantern(t: float = 0.0, gust: float = 0.0) -> Text:
     for i, line in enumerate(_LANTERN):
         if i:
             lamp.append("\n")
-        chars = list(line)
+        chars = list(line.ljust(_L_PAD_W))
         if i in _L_TAIL:
-            # 尾巴摆:越往下摆得越多,像挂坠;行是 rstrip 过的,先补齐宽度再移
+            # 尾巴摆:越往下摆得越多,像挂坠;行补齐固定宽度,摆动不改列宽
             reach = 0.55 * (i - 22) + 2.2 * gust
             dx = round(math.sin(t * sway_speed) * reach)
             dx = max(-3, min(3, dx))
             if dx:
-                chars = list(line.ljust(_LANTERN_W))
-                shifted = [" "] * _LANTERN_W
+                shifted = [" "] * _L_PAD_W
                 for j, ch in enumerate(chars):
                     nj = j + dx
-                    if 0 <= nj < _LANTERN_W:
+                    if 0 <= nj < _L_PAD_W:
                         shifted[nj] = ch
                 chars = shifted
         for j, ch in enumerate(chars):
@@ -472,10 +473,11 @@ def _cwd_display() -> str:
     return cwd
 
 
-def _lcode_mark(version: str) -> Table:
+def _lcode_mark(version: str, phrase: str = "") -> Table:
     """头部文字栏:品牌行、LCODE 字标、分隔线、路径、模型、操作提示。
 
     和灯笼并排放,整体垂直居中(见 _welcome_banner)。
+    phrase 是点击灯笼冒出来的彩蛋,追加在最后一行。
     """
     brand = Text()
     brand.append("▎", style=f"bold {_GOLD}")
@@ -511,6 +513,8 @@ def _lcode_mark(version: str) -> Table:
     block.add_row(model_line)
     block.add_row(help_line)
     block.add_row(egg_line)
+    if phrase:
+        block.add_row(Text(f"❝ {phrase} ❞", style=f"bold {_GOLD}"))
     return block
 
 
@@ -530,13 +534,7 @@ def _renderable_rows(renderable: object, width: int = 64) -> int:
 def _welcome_banner(version: str, t: float = 0.0, phrase: str = "") -> RenderableType:
     """欢迎横幅:左边灯笼,右边文字栏,文字栏对着灯笼身子垂直居中。"""
     lamp = _lantern(t)
-    mark = _lcode_mark(version)
-    if phrase:
-        # 彩蛋短语:盖在灯笼上方的吊绳旁,亮金色,待几秒自己消失
-        head = Text(no_wrap=True)
-        head.append(" " * 4)
-        head.append(phrase, style=f"bold {_GOLD}")
-        lamp = Text.assemble(head, Text("\n"), lamp)
+    mark = _lcode_mark(version, phrase)
     lamp_rows = str(lamp.plain).count("\n") + 1
     mark_rows = _renderable_rows(mark)
     pad = max(0, (lamp_rows - mark_rows) // 2)
