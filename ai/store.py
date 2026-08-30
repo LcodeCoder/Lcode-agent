@@ -154,6 +154,12 @@ class Store:
             self._conn.execute(
                 "ALTER TABLE session ADD COLUMN project_path TEXT NOT NULL DEFAULT ''"
             )
+        # 每个 session 的 token 记账:重启后底部 ↑↓/cache 接着算,不再归零
+        for col in ("tokens_in", "tokens_out", "tokens_cache"):
+            if col not in cols:
+                self._conn.execute(
+                    f"ALTER TABLE session ADD COLUMN {col} INTEGER NOT NULL DEFAULT 0"
+                )
         msg_cols = {
             str(row[1])
             for row in self._conn.execute("PRAGMA table_info(message)").fetchall()
@@ -290,6 +296,44 @@ class Store:
             path = str(row["project_path"] or "")
             if path:
                 self._project_path = path
+
+    def add_usage(
+        self, session_id: str, tokens_in: int, tokens_out: int, tokens_cache: int
+    ) -> None:
+        """把这一轮的官方用量记到 session 上,重启后还在。"""
+        if not session_id or not (tokens_in or tokens_out or tokens_cache):
+            return
+        self._conn.execute(
+            """
+            UPDATE session
+            SET tokens_in=tokens_in+?, tokens_out=tokens_out+?,
+                tokens_cache=tokens_cache+?
+            WHERE id=?
+            """,
+            (
+                max(0, int(tokens_in)),
+                max(0, int(tokens_out)),
+                max(0, int(tokens_cache)),
+                session_id,
+            ),
+        )
+        self._conn.commit()
+
+    def usage_of(self, session_id: str) -> tuple[int, int, int]:
+        """(tokens_in, tokens_out, tokens_cache),没有就全 0。"""
+        if not session_id:
+            return 0, 0, 0
+        row = self._conn.execute(
+            "SELECT tokens_in, tokens_out, tokens_cache FROM session WHERE id=?",
+            (session_id,),
+        ).fetchone()
+        if not row:
+            return 0, 0, 0
+        return (
+            int(row["tokens_in"] or 0),
+            int(row["tokens_out"] or 0),
+            int(row["tokens_cache"] or 0),
+        )
 
     def touch(self, session_id: str) -> None:
         self._conn.execute(
@@ -505,11 +549,11 @@ class Store:
         if not checkpoint_id:
             return
         root = self._root()
+        resolved = path.resolve()
         try:
-            resolved = path.resolve()
             rel = str(resolved.relative_to(root)).replace("\\", "/")
         except ValueError:
-            return
+            rel = str(resolved)
         hit = self._conn.execute(
             """
             SELECT 1 FROM snapshot_file
@@ -597,11 +641,8 @@ class Store:
             ).fetchall()
             for f in files:
                 rel = str(f["relpath"])
-                dest = (root / rel).resolve()
-                try:
-                    dest.relative_to(root)
-                except ValueError:
-                    continue
+                raw = Path(rel)
+                dest = raw.resolve() if raw.is_absolute() else (root / rel).resolve()
                 if int(f["existed"] or 0) == 0:
                     if dest.is_file():
                         dest.unlink()

@@ -129,6 +129,16 @@ def _extract_usage(obj: dict) -> dict | None:
     return None
 
 
+def _is_tool_arg_event(typ: str) -> bool:
+    """function_call_arguments.delta 这类是工具 JSON,不是给用户看的正文。"""
+    t = (typ or "").lower()
+    if "function_call" in t or "tool_call" in t:
+        return True
+    if "arguments" in t and "delta" in t:
+        return True
+    return False
+
+
 def _pick_stream_pieces(obj: dict) -> list[tuple[str, object]]:
     """从一块 SSE JSON 里挑出思考/正文/用量。认不出就返回空列表。"""
     pieces: list[tuple[str, object]] = []
@@ -162,6 +172,9 @@ def _pick_stream_pieces(obj: dict) -> list[tuple[str, object]]:
         pieces.append(("usage", usage))
     typ = str(obj.get("type") or "")
     if "delta" not in typ:
+        return pieces
+    # 工具参数走 tool_delta,这里再拼进正文会变成满屏 \n 字面量
+    if _is_tool_arg_event(typ):
         return pieces
     delta = obj.get("delta")
     if isinstance(delta, str):
@@ -212,39 +225,136 @@ def as_messages(prompt: str | list[dict]) -> list[dict]:
     return out
 
 
-def _responses_input(messages: list[dict]):
-    """responses 单句仍走字符串;带 tool 的走完整 item 列表。"""
-    if len(messages) == 1 and messages[0].get("role") == "user" and not messages[0].get("tool_calls"):
-        return messages[0].get("content") or ""
-    out: list[dict] = []
+def _call_id_of(call: dict) -> str:
+    fn = call.get("function") if isinstance(call.get("function"), dict) else {}
+    return str(call.get("call_id") or call.get("id") or fn.get("id") or "").strip()
+
+
+def _call_name_args(call: dict) -> tuple[str, str]:
+    fn = call.get("function") if isinstance(call.get("function"), dict) else {}
+    name = str(call.get("name") or fn.get("name") or "")
+    raw = call.get("arguments")
+    if raw is None:
+        raw = fn.get("arguments")
+    if isinstance(raw, (dict, list)):
+        try:
+            raw = json.dumps(raw, ensure_ascii=False)
+        except (TypeError, ValueError):
+            raw = "{}"
+    return name, str(raw or "{}")
+
+
+def ensure_tool_outputs(messages: list[dict]) -> list[dict]:
+    """每个 tool_call 必须带一条 tool 结果,否则 completions/responses 会 400。"""
+    have: set[str] = set()
+    needed: list[str] = []
     for msg in messages:
+        if not isinstance(msg, dict):
+            continue
+        if msg.get("role") == "tool":
+            cid = str(msg.get("tool_call_id") or msg.get("call_id") or "").strip()
+            if cid:
+                have.add(cid)
+        for call in msg.get("tool_calls") or []:
+            if isinstance(call, dict):
+                cid = _call_id_of(call)
+                if cid:
+                    needed.append(cid)
+        if msg.get("type") == "function_call":
+            cid = str(msg.get("call_id") or msg.get("id") or "").strip()
+            if cid:
+                needed.append(cid)
+        if msg.get("type") == "function_call_output":
+            cid = str(msg.get("call_id") or "").strip()
+            if cid:
+                have.add(cid)
+    missing = [cid for cid in needed if cid not in have]
+    if not missing:
+        return messages
+    out = list(messages)
+    for cid in missing:
+        out.append(
+            {
+                "role": "tool",
+                "tool_call_id": cid,
+                "content": "（无结果）",
+            }
+        )
+    return out
+
+
+def _responses_input(messages: list[dict]):
+    """responses:每个 function_call 后面紧跟对应 output,否则会报 No tool output found。"""
+    if (
+        len(messages) == 1
+        and messages[0].get("role") == "user"
+        and not messages[0].get("tool_calls")
+    ):
+        return messages[0].get("content") or ""
+    outputs: dict[str, str] = {}
+    for msg in messages:
+        if not isinstance(msg, dict):
+            continue
+        if msg.get("role") == "tool":
+            cid = str(msg.get("tool_call_id") or msg.get("call_id") or "").strip()
+            if cid:
+                outputs[cid] = str(msg.get("content") or "")
+        elif msg.get("type") == "function_call_output":
+            cid = str(msg.get("call_id") or "").strip()
+            if cid:
+                outputs[cid] = str(msg.get("output") or msg.get("content") or "")
+    out: list[dict] = []
+    emitted: set[str] = set()
+
+    def emit_call(call: dict) -> None:
+        cid = _call_id_of(call)
+        if not cid or cid in emitted:
+            return
+        name, arguments = _call_name_args(call)
+        item: dict = {
+            "type": "function_call",
+            "call_id": cid,
+            "name": name,
+            "arguments": arguments,
+        }
+        if call.get("id") and str(call.get("id")) != cid:
+            item["id"] = str(call["id"])
+        out.append(item)
+        out.append(
+            {
+                "type": "function_call_output",
+                "call_id": cid,
+                "output": outputs.get(cid, "（无结果）"),
+            }
+        )
+        emitted.add(cid)
+
+    for msg in messages:
+        if not isinstance(msg, dict):
+            continue
+        if msg.get("role") == "tool" or msg.get("type") == "function_call_output":
+            continue
+        if msg.get("type") == "function_call":
+            emit_call(msg)
+            continue
         if msg.get("type"):
             out.append(msg)
             continue
-        if msg.get("role") == "tool":
-            out.append(
-                {
-                    "type": "function_call_output",
-                    "call_id": msg.get("tool_call_id") or msg.get("id") or "",
-                    "output": msg.get("content") or "",
-                }
-            )
+        calls = msg.get("tool_calls") or []
+        text = msg.get("content")
+        if calls:
+            if text:
+                out.append({"role": "assistant", "content": text})
+            for call in calls:
+                if isinstance(call, dict):
+                    emit_call(call)
             continue
-        if msg.get("tool_calls"):
-            for call in msg["tool_calls"]:
-                fn = call.get("function") or {}
-                out.append(
-                    {
-                        "type": "function_call",
-                        "call_id": call.get("id") or "",
-                        "name": fn.get("name") or "",
-                        "arguments": fn.get("arguments") or "",
-                    }
-                )
-            if msg.get("content"):
-                out.append({"role": "assistant", "content": msg["content"]})
-            continue
-        out.append({"role": msg.get("role") or "user", "content": msg.get("content") or ""})
+        out.append(
+            {
+                "role": msg.get("role") or "user",
+                "content": text or "",
+            }
+        )
     return out
 
 
@@ -252,6 +362,7 @@ class _ToolAcc:
     def __init__(self) -> None:
         self.by_index: dict[int, dict[str, str]] = {}
         self.by_id: dict[str, dict[str, str]] = {}
+        self._item_to_call: dict[str, str] = {}
 
     def ingest_completions(self, obj: dict) -> None:
         choices = obj.get("choices")
@@ -271,27 +382,94 @@ class _ToolAcc:
             if fn.get("arguments"):
                 slot["arguments"] += str(fn["arguments"])
 
+    def snapshot(self) -> list[dict[str, str]]:
+        """流式中途的工具调用,名字还没到也先给界面。"""
+        rows = list(self.by_index.values()) + list(self.by_id.values())
+        out: list[dict[str, str]] = []
+        seen: set[int] = set()
+        for row in rows:
+            ident = id(row)
+            if ident in seen:
+                continue
+            seen.add(ident)
+            if not (row.get("name") or row.get("arguments")):
+                continue
+            out.append(
+                {
+                    "id": row.get("id") or "",
+                    "name": row.get("name") or "",
+                    "arguments": row.get("arguments") or "",
+                }
+            )
+        return out
+
+    def signature(self) -> tuple:
+        return tuple(
+            (row.get("id"), row.get("name"), len(row.get("arguments") or ""))
+            for row in self.snapshot()
+        )
+
+    def _slot(self, call_id: str) -> dict[str, str] | None:
+        call_id = (call_id or "").strip()
+        if not call_id:
+            return None
+        return self.by_id.setdefault(call_id, {"id": call_id, "name": "", "arguments": ""})
+
     def ingest_responses(self, obj: dict) -> None:
         typ = str(obj.get("type") or "")
         item = obj.get("item")
         if isinstance(item, dict) and (
             "function_call" in str(item.get("type") or "") or item.get("name")
         ):
-            call_id = str(item.get("call_id") or item.get("id") or "")
-            if call_id:
-                slot = self.by_id.setdefault(call_id, {"id": call_id, "name": "", "arguments": ""})
+            call_id = str(item.get("call_id") or "").strip()
+            item_id = str(item.get("id") or "").strip()
+            if item_id and call_id:
+                self._item_to_call[item_id] = call_id
+            if not call_id:
+                call_id = self._item_to_call.get(item_id, "")
+            if not call_id:
+                call_id = item_id
+            pending = None
+            if item_id and call_id and item_id != call_id:
+                pending = self.by_id.pop(item_id, None)
+            slot = self._slot(call_id)
+            if slot is not None:
+                if pending:
+                    if pending.get("name") and not slot.get("name"):
+                        slot["name"] = pending["name"]
+                    if len(pending.get("arguments") or "") > len(slot.get("arguments") or ""):
+                        slot["arguments"] = pending["arguments"]
                 if item.get("name"):
                     slot["name"] = str(item["name"])
                 if item.get("arguments"):
                     slot["arguments"] = str(item["arguments"])
         if "function_call_arguments" in typ:
-            call_id = str(obj.get("call_id") or obj.get("item_id") or "")
+            call_id = str(obj.get("call_id") or "").strip()
+            item_id = str(obj.get("item_id") or "").strip()
             if not call_id:
+                call_id = self._item_to_call.get(item_id, "")
+            if not call_id:
+                call_id = item_id
+            if item_id and call_id and item_id != call_id:
+                self._item_to_call[item_id] = call_id
+                pending = self.by_id.pop(item_id, None)
+            else:
+                pending = None
+            slot = self._slot(call_id)
+            if slot is None:
                 return
-            slot = self.by_id.setdefault(call_id, {"id": call_id, "name": "", "arguments": ""})
+            if pending:
+                if pending.get("name") and not slot.get("name"):
+                    slot["name"] = pending["name"]
+                if len(pending.get("arguments") or "") > len(slot.get("arguments") or ""):
+                    slot["arguments"] = pending["arguments"]
             delta = obj.get("delta")
             if isinstance(delta, str):
                 slot["arguments"] += delta
+            elif isinstance(delta, dict):
+                piece = delta.get("arguments") or delta.get("text") or delta.get("content") or ""
+                if piece:
+                    slot["arguments"] += str(piece)
             if obj.get("name"):
                 slot["name"] = str(obj["name"])
             if obj.get("arguments") and "delta" not in typ:
@@ -327,7 +505,7 @@ async def stream_completions(
     """旧协议流式:POST /chat/completions, stream=true。"""
     payload = {
         "model": MODEL,
-        "messages": messages,
+        "messages": ensure_tool_outputs(messages),
         "max_tokens": 4096,
         "stream": True,
         "stream_options": {"include_usage": True},
@@ -336,6 +514,7 @@ async def stream_completions(
         payload["tools"] = tools
         payload["tool_choice"] = "auto"
     acc = _ToolAcc()
+    last_sig = None
     async with session.post(COMPLETIONS_URL, json=payload) as resp:
         if resp.status != 200:
             body = await resp.text()
@@ -344,6 +523,12 @@ async def stream_completions(
             acc.ingest_completions(obj)
             for kind, text in _pick_stream_pieces(obj):
                 yield kind, text
+            sig = acc.signature()
+            if sig != last_sig:
+                last_sig = sig
+                snap = acc.snapshot()
+                if snap:
+                    yield "tool_delta", snap
     calls = acc.finished()
     if calls:
         yield "tool_calls", calls
@@ -357,13 +542,14 @@ async def stream_responses(
     """新协议流式:POST /responses, stream=true。"""
     payload = {
         "model": MODEL,
-        "input": _responses_input(messages),
+        "input": _responses_input(ensure_tool_outputs(messages)),
         "max_output_tokens": 4096,
         "stream": True,
     }
     if tools:
         payload["tools"] = tools
     acc = _ToolAcc()
+    last_sig = None
     async with session.post(RESPONSES_URL, json=payload) as resp:
         if resp.status != 200:
             body = await resp.text()
@@ -372,6 +558,12 @@ async def stream_responses(
             acc.ingest_responses(obj)
             for kind, text in _pick_stream_pieces(obj):
                 yield kind, text
+            sig = acc.signature()
+            if sig != last_sig:
+                last_sig = sig
+                snap = acc.snapshot()
+                if snap:
+                    yield "tool_delta", snap
     calls = acc.finished()
     if calls:
         yield "tool_calls", calls
@@ -388,6 +580,18 @@ async def ask_stream(prompt: str | list[dict], tools: list[dict] | None = None):
     timeout = aiohttp.ClientTimeout(total=180)
     async with aiohttp.ClientSession(timeout=timeout, headers=headers()) as session:
         if tools:
+            if REQUEST_TYPE == "responses":
+                try:
+                    async for piece in stream_responses(
+                        session, messages, responses_tools_from(tools)
+                    ):
+                        yield piece
+                    return
+                except RuntimeError:
+                    pass
+                async for piece in stream_completions(session, messages, tools):
+                    yield piece
+                return
             try:
                 async for piece in stream_completions(session, messages, tools):
                     yield piece
@@ -433,12 +637,10 @@ async def ask(prompt: str | list[dict]) -> str:
     thinking = []
     answer = []
     async for kind, text in ask_stream(prompt):
-        if kind == "usage":
-            continue
         if kind == "thinking":
-            thinking.append(text)
-        else:
-            answer.append(text)
+            thinking.append(str(text))
+        elif kind == "answer":
+            answer.append(str(text))
     text = "".join(answer).strip()
     if not text and thinking:
         text = "".join(thinking).strip()

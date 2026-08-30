@@ -1,10 +1,11 @@
 """Grok Build 同名内置工具:读改搜列、终端、待办、网页。
 
-参数名和 Grok 对齐。默认只动当前工作目录里的文件。
+参数名和 Grok 对齐。相对路径相对当前工作目录,也允许项目外的绝对路径。
 """
 
 from __future__ import annotations
 
+import asyncio
 import difflib
 import json
 import os
@@ -40,12 +41,7 @@ def _safe_path(raw: str) -> Path:
     path = Path(text)
     if not path.is_absolute():
         path = ROOT / path
-    path = path.resolve()
-    try:
-        path.relative_to(ROOT)
-    except ValueError as exc:
-        raise ValueError(f"路径超出项目目录: {path}") from exc
-    return path
+    return path.resolve()
 
 
 def _clip(text: str, limit: int = 80_000) -> str:
@@ -282,7 +278,8 @@ async def execute_tool_async(name: str, arguments: dict) -> str:
         return await _web_search(arguments or {})
     if key == "web_fetch":
         return await _web_fetch(arguments or {})
-    return execute_tool(name, arguments or {})
+    # 终端、文件 IO 这些同步工具丢进线程池,别把 TUI 的事件循环冻住
+    return await asyncio.to_thread(execute_tool, name, arguments or {})
 
 
 def _relpath(path: Path) -> str:
@@ -368,6 +365,216 @@ def tool_is_sensitive(name: str, arguments: dict | None = None) -> bool:
     """ask 模式下要先问用户的操作:改文件、覆盖文件、跑终端。"""
     key = normalize_tool_name(name)
     return key in ("run_terminal_command", "search_replace", "write")
+
+
+_JSON_ESC = {
+    '"': '"',
+    "\\": "\\",
+    "/": "/",
+    "b": "\b",
+    "f": "\f",
+    "n": "\n",
+    "r": "\r",
+    "t": "\t",
+}
+
+_TOOL_STRING_KEYS = (
+    "file_path",
+    "target_file",
+    "target_directory",
+    "path",
+    "contents",
+    "content",
+    "old_string",
+    "new_string",
+    "command",
+    "working_directory",
+    "pattern",
+    "query",
+    "url",
+)
+
+
+def unescape_json_fragment(raw: str) -> str:
+    """把 JSON 字符串里的 \\n \\t \\\" 还原成真正字符;末尾半截转义丢掉。"""
+    out: list[str] = []
+    i = 0
+    n = len(raw or "")
+    while i < n:
+        ch = raw[i]
+        if ch != "\\":
+            out.append(ch)
+            i += 1
+            continue
+        if i + 1 >= n:
+            break
+        nxt = raw[i + 1]
+        if nxt == "u":
+            if i + 5 >= n:
+                break
+            try:
+                out.append(chr(int(raw[i + 2 : i + 6], 16)))
+            except ValueError:
+                out.append(nxt)
+                i += 2
+                continue
+            i += 6
+            continue
+        out.append(_JSON_ESC.get(nxt, nxt))
+        i += 2
+    return "".join(out)
+
+
+def _json_string_body(raw: str, start: int) -> str:
+    """取开始引号之后到未转义结束引号之前的原文(含转义);没闭合就接到末尾。"""
+    i = start
+    n = len(raw)
+    while i < n:
+        ch = raw[i]
+        if ch == '"':
+            return raw[start:i]
+        if ch == "\\":
+            i += 2
+            continue
+        i += 1
+    return raw[start:]
+
+
+def _extract_json_string(raw: str, key: str) -> str | None:
+    needle = f'"{key}"'
+    start = 0
+    while True:
+        idx = raw.find(needle, start)
+        if idx < 0:
+            return None
+        i = idx + len(needle)
+        n = len(raw)
+        while i < n and raw[i] in " \t\r\n":
+            i += 1
+        if i >= n or raw[i] != ":":
+            start = idx + 1
+            continue
+        i += 1
+        while i < n and raw[i] in " \t\r\n":
+            i += 1
+        if i >= n or raw[i] != '"':
+            start = idx + 1
+            continue
+        return unescape_json_fragment(_json_string_body(raw, i + 1))
+
+
+def parse_tool_arguments(raw: str) -> dict:
+    """完整 JSON 直接解析;流式半截则尽量抽出字符串字段,\\n 已经还原。"""
+    text = raw or ""
+    stripped = text.strip()
+    if not stripped:
+        return {}
+    try:
+        data = json.loads(stripped)
+        return data if isinstance(data, dict) else {}
+    except json.JSONDecodeError:
+        pass
+    out: dict = {}
+    for key in _TOOL_STRING_KEYS:
+        val = _extract_json_string(text, key)
+        if val is not None:
+            out[key] = val
+    return out
+
+
+def looks_like_tool_args(text: str) -> bool:
+    """助手正文里误塞进来的工具 JSON:以 { 开头,带 contents/command 这类键。"""
+    s = (text or "").lstrip()
+    if not s.startswith("{"):
+        return False
+    keys = (
+        '"contents"',
+        '"new_string"',
+        '"old_string"',
+        '"file_path"',
+        '"command"',
+        '"target_file"',
+    )
+    return any(k in s for k in keys)
+
+
+def _preview_rel(path: str) -> str:
+    raw = (path or "").strip()
+    if not raw:
+        return ""
+    try:
+        return _relpath(_safe_path(raw))
+    except Exception:
+        return raw
+
+
+def preview_tool_arguments(name: str, raw: str) -> str:
+    """流式工具参数给人看:写入/替换从第一块起就按真换行展示,不要字面 \\n。"""
+    args = parse_tool_arguments(raw)
+    key = normalize_tool_name(name)
+    if not key:
+        if "new_string" in args or "old_string" in args:
+            key = "search_replace"
+        elif "contents" in args or "content" in args:
+            key = "write"
+        elif "command" in args:
+            key = "run_terminal_command"
+    if key == "write":
+        rel = _preview_rel(
+            str(args.get("file_path") or args.get("target_file") or args.get("path") or "")
+        )
+        body = args.get("contents")
+        if body is None:
+            body = args.get("content")
+        body = str(body or "")
+        lines = body.splitlines()
+        if body and not lines:
+            lines = [body]
+        rows = [f"+{i:>5}|{line}" for i, line in enumerate(lines, start=1)]
+        header = f"写入中: {rel}" if rel else "写入中"
+        if not rows:
+            return header
+        return f"{header}\n\n" + "\n".join(_clip_rows(rows))
+    if key == "search_replace":
+        rel = _preview_rel(str(args.get("file_path") or ""))
+        old = str(args.get("old_string") or "")
+        new = str(args.get("new_string") or "")
+        rows: list[str] = []
+        if old:
+            for line in old.splitlines() or [old]:
+                rows.append(f"-{line}")
+        if new:
+            for line in new.splitlines() or [new]:
+                rows.append(f"+{line}")
+        header = f"替换中: {rel}" if rel else "替换中"
+        if not rows:
+            return header
+        return f"{header}\n\n" + "\n".join(_clip_rows(rows))
+    if key == "run_terminal_command":
+        cmd = str(args.get("command") or "")
+        cwd = str(args.get("working_directory") or "")
+        if cmd and cwd:
+            return f"{cmd}\n(cwd {cwd})"
+        return cmd or (f"cwd {cwd}" if cwd else unescape_json_fragment(raw or ""))
+    if args:
+        try:
+            return json.dumps(args, ensure_ascii=False, indent=2)
+        except (TypeError, ValueError):
+            pass
+    return unescape_json_fragment(raw or "")
+
+
+def pretty_stream_text(text: str) -> str:
+    """历史里误存的工具 JSON,展示时也按换行还原。"""
+    if not looks_like_tool_args(text):
+        return text
+    guessed = "write"
+    if '"new_string"' in text or '"old_string"' in text:
+        guessed = "search_replace"
+    elif '"command"' in text and '"contents"' not in text and '"content"' not in text:
+        guessed = "run_terminal_command"
+    preview = preview_tool_arguments(guessed, text)
+    return preview or unescape_json_fragment(text)
 
 
 def permit_preview(name: str, arguments: dict | None = None) -> str:
@@ -687,7 +894,7 @@ def _grep(args: dict) -> str:
             text = path.read_text(encoding="utf-8", errors="replace")
         except OSError:
             continue
-        rel = path.relative_to(ROOT)
+        rel = _relpath(path)
         for i, line in enumerate(text.splitlines(), start=1):
             if rx.search(line):
                 hits.append(f"{rel}:{i}:{line}")
