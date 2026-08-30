@@ -1581,17 +1581,17 @@ class ModelPicker(Vertical):
         border: none;
     }
     ModelPicker OptionList > .option-list--option-highlighted {
-        color: #d9a84e;
-        background: ansi_default;
+        color: #f0e2c0;
+        background: #4a3f22;
         text-style: bold;
     }
     ModelPicker OptionList:focus > .option-list--option-highlighted {
-        color: #d9a84e;
-        background: ansi_default;
+        color: #f5e6c4;
+        background: #5a4b28;
         text-style: bold;
     }
     ModelPicker OptionList > .option-list--option-hover {
-        background: ansi_default;
+        background: #3a3222;
         color: #f0e2c0;
     }
     """
@@ -1722,17 +1722,17 @@ class EffortPicker(Vertical):
         border: none;
     }
     EffortPicker OptionList > .option-list--option-highlighted {
-        color: #d9a84e;
-        background: ansi_default;
+        color: #f0e2c0;
+        background: #4a3f22;
         text-style: bold;
     }
     EffortPicker OptionList:focus > .option-list--option-highlighted {
-        color: #d9a84e;
-        background: ansi_default;
+        color: #f5e6c4;
+        background: #5a4b28;
         text-style: bold;
     }
     EffortPicker OptionList > .option-list--option-hover {
-        background: ansi_default;
+        background: #3a3222;
         color: #f0e2c0;
     }
     """
@@ -1861,17 +1861,17 @@ class SessionPicker(Vertical):
         border: none;
     }
     SessionPicker OptionList > .option-list--option-highlighted {
-        color: #d9a84e;
-        background: ansi_default;
+        color: #f0e2c0;
+        background: #4a3f22;
         text-style: bold;
     }
     SessionPicker OptionList:focus > .option-list--option-highlighted {
-        color: #d9a84e;
-        background: ansi_default;
+        color: #f5e6c4;
+        background: #5a4b28;
         text-style: bold;
     }
     SessionPicker OptionList > .option-list--option-hover {
-        background: ansi_default;
+        background: #3a3222;
         color: #f0e2c0;
     }
     """
@@ -1984,17 +1984,17 @@ class HistoryPicker(Vertical):
         border: none;
     }
     HistoryPicker OptionList > .option-list--option-highlighted {
-        color: #d9a84e;
-        background: ansi_default;
+        color: #f0e2c0;
+        background: #4a3f22;
         text-style: bold;
     }
     HistoryPicker OptionList:focus > .option-list--option-highlighted {
-        color: #d9a84e;
-        background: ansi_default;
+        color: #f5e6c4;
+        background: #5a4b28;
         text-style: bold;
     }
     HistoryPicker OptionList > .option-list--option-hover {
-        background: ansi_default;
+        background: #3a3222;
         color: #f0e2c0;
     }
     """
