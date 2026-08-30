@@ -41,10 +41,12 @@ from textual.worker import get_current_worker
 
 from ai.compress import prepare_context
 from ai.openai_protocol import (
+    REASONING_EFFORT,
     ask_stream,
     fetch_model_limits,
     reset_model_limits,
     set_model,
+    set_reasoning_effort,
 )
 from ai.settings import get_permission_mode, load_runtime, save_permission_mode
 from ai.store import Store
@@ -1313,6 +1315,7 @@ SLASH_COMMANDS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
     ("/zip", "手动压缩上下文，可加保留提示", ("/compact",)),
     ("/history", "回退到某次提问前的代码和对话", ("/rewind", "/undo")),
     ("/model", "切换模型：/model 弹列表，/model <序号或id> 直接切", ()),
+    ("/effort", "推理等级：/effort 弹列表，或 /effort low|medium|high|默认", ()),
     ("/rename", "给当前窗口改名：/rename <新标题>", ()),
     ("/delwin", "删除一个历史窗口：/delwin <id前缀>，当前窗口不能删", ()),
     ("/export", "把当前窗口的对话导出成 Markdown 文件", ("/save",)),
@@ -1656,6 +1659,161 @@ class ModelPicker(Vertical):
         mid = event.option_id or (event.option.id if event.option else "")
         if mid:
             self.post_message(self.Picked(mid))
+
+
+# 推理等级选项:(值, 展示名, 说明);"" 表示不发参数,由服务端自己决定
+_EFFORT_OPTIONS: tuple[tuple[str, str, str], ...] = (
+    ("", "默认", "不发参数，由服务端自己决定"),
+    ("low", "低", "快，省 token"),
+    ("medium", "中", "均衡"),
+    ("high", "高", "慢，推理更深"),
+)
+
+# 启发式:模型 id 长这样的多半是推理模型(o3/gpt-5/R1/QwQ/thinking…)
+_REASONING_HINT = re.compile(
+    r"(^|[-_/.])(o[1345](-mini|preview|-pro)?|gpt-5|reasoner|r[12]|qwq|thinking)",
+    re.I,
+)
+
+
+def _looks_like_reasoning_model(model_id: str) -> bool:
+    return bool(_REASONING_HINT.search(model_id or ""))
+
+
+class EffortPicker(Vertical):
+    """选完模型后弹出的推理等级选择;也由 /effort 唤出。"""
+
+    class Picked(Message):
+        def __init__(self, effort: str) -> None:
+            super().__init__()
+            self.effort = effort
+
+    DEFAULT_CSS = """
+    EffortPicker {
+        width: 1fr;
+        height: auto;
+        max-height: 14;
+        background: ansi_default;
+        display: none;
+        padding: 0 1 1 1;
+        overflow-x: hidden;
+        overflow-y: auto;
+    }
+    EffortPicker #effort-head {
+        width: 1fr;
+        height: 1;
+        background: ansi_default;
+        color: grey;
+        text-wrap: nowrap;
+        overflow: hidden;
+    }
+    EffortPicker OptionList {
+        width: 1fr;
+        height: auto;
+        max-height: 8;
+        background: ansi_default;
+        color: grey;
+        border: none;
+        padding: 0;
+        overflow-x: hidden;
+    }
+    EffortPicker OptionList:focus {
+        background: ansi_default;
+        background-tint: ansi_default;
+        border: none;
+    }
+    EffortPicker OptionList > .option-list--option-highlighted {
+        color: #f5d90a;
+        background: ansi_default;
+        text-style: bold;
+    }
+    EffortPicker OptionList:focus > .option-list--option-highlighted {
+        color: #f5d90a;
+        background: ansi_default;
+        text-style: bold;
+    }
+    EffortPicker OptionList > .option-list--option-hover {
+        background: ansi_default;
+        color: #fff6b0;
+    }
+    """
+
+    def __init__(self, **kwargs) -> None:
+        super().__init__(**kwargs)
+        self._values: list[str] = []
+
+    def compose(self) -> ComposeResult:
+        yield Static("", id="effort-head")
+        yield OptionList(id="effort-list", compact=True)
+
+    def _listing(self) -> OptionList:
+        return self.query_one("#effort-list", OptionList)
+
+    def set_efforts(
+        self, model_id: str, current: str, detected: bool | None
+    ) -> None:
+        """detected: True=疑似推理模型 False=看不出来 None=未知。"""
+        head = self.query_one("#effort-head", Static)
+        line = Text()
+        line.append("▎", style=f"bold {_GOLD}")
+        line.append(f"{model_id} ", style=f"bold {_GOLD}")
+        if detected:
+            line.append("疑似推理模型，选推理等级    ", style="dim")
+        else:
+            line.append("选推理等级（看不出来的就选默认）    ", style="dim")
+        line.append("↑↓ 移动  回车确定  Esc跳过", style="dim")
+        head.update(line)
+        self._values = [v for v, _, _ in _EFFORT_OPTIONS]
+        options: list[Option] = []
+        highlight = 0
+        for i, (value, name, desc) in enumerate(_EFFORT_OPTIONS):
+            label = Text()
+            chosen = value == current
+            if chosen:
+                label.append("● ", style=f"bold {_GOLD}")
+                label.append(f"{name:<4}", style=f"bold {_GOLD}")
+            else:
+                label.append("  ")
+                label.append(f"{name:<4}", style="cyan")
+            label.append(desc, style="dim")
+            options.append(Option(label, id=value or "default"))
+            if chosen:
+                highlight = i
+        if not current and detected:
+            # 疑似推理模型又没设过:默认停在「高」上
+            highlight = next(
+                (i for i, (v, _, _) in enumerate(_EFFORT_OPTIONS) if v == "high"),
+                highlight,
+            )
+        listing = self._listing()
+        listing.set_options(options)
+        listing.highlighted = highlight
+        self.display = True
+
+    def hide(self) -> None:
+        self.display = False
+        try:
+            self._listing().clear_options()
+        except Exception:
+            pass
+
+    def confirm(self) -> None:
+        try:
+            self._listing().action_select()
+        except Exception:
+            pass
+
+    def move(self, delta: int) -> None:
+        listing = self._listing()
+        if delta > 0:
+            listing.action_cursor_down()
+        elif delta < 0:
+            listing.action_cursor_up()
+
+    def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
+        event.stop()
+        oid = event.option_id or (event.option.id if event.option else "")
+        self.post_message(self.Picked("" if oid == "default" else oid))
 
 
 class SessionPicker(Vertical):
@@ -2229,6 +2387,7 @@ class AgentApp(App):
         self._busy = False
         self._hold_queue = False
         self._pending_prompt: str | None = None
+        self._pending_model: str = ""  # 模型选择器里选中、等待选推理等级的模型
         self._session_stack: list[str] = []
         self._checkpoint_id: str | None = None
         self._run_id = 0
@@ -2252,6 +2411,7 @@ class AgentApp(App):
             yield FileHints(id="file-hints")
             yield SessionPicker(id="win-picker")
             yield ModelPicker(id="model-picker")
+            yield EffortPicker(id="effort-picker")
             yield HistoryPicker(id="hist-picker")
             yield RunStatus(id="run-status")
             yield Input(placeholder="Ask the Lcode something, then Enter, bro.", id="prompt")
@@ -2374,6 +2534,7 @@ class AgentApp(App):
         self._hide_picker()
         self._hide_hist()
         self._hide_model_picker()
+        self._hide_effort_picker()
         if prompt.startswith("/"):
             self._slash(prompt)
             return
@@ -2452,6 +2613,20 @@ class AgentApp(App):
                 return
             self._switch_model(name)
             await self._note(f"已切到模型 {name}，写回 ~/.lcode/config.json。")
+            return
+        if cmd in ("/effort", "/reasoning"):
+            arg2 = arg.strip().lower()
+            alias = {"低": "low", "中": "medium", "高": "high", "默认": "", "default": "", "none": ""}
+            if arg2 in ("low", "medium", "high") or arg2 in alias:
+                picked = alias.get(arg2, arg2)
+                if picked != self._current_effort():
+                    set_reasoning_effort(picked)
+                    CONFIG["reasoningEffort"] = picked
+                await self._note(
+                    f"推理等级: {'默认(不发参数)' if not picked else picked}。"
+                )
+                return
+            self._show_effort_picker(str(CONFIG.get("model") or ""))
             return
         if cmd in ("/rename",):
             if not arg.strip():
@@ -2741,10 +2916,75 @@ class AgentApp(App):
 
     def on_model_picker_picked(self, event: ModelPicker.Picked) -> None:
         event.stop()
-        self._hide_model_picker(focus_input=True)
-        if event.model_id and event.model_id != CONFIG.get("model"):
-            self._switch_model(event.model_id)
-            self.run_worker(self._note(f"已切到模型 {event.model_id}。"))
+        self._hide_model_picker()
+        mid = event.model_id
+        if not mid:
+            return
+        if mid == str(CONFIG.get("model") or ""):
+            # 同一个模型也允许只改推理等级:接着弹等级选择
+            self._show_effort_picker(mid)
+            return
+        # 选完模型 → 链式弹出推理等级选择
+        self._pending_model = mid
+        self._show_effort_picker(mid)
+
+    def _effort_picker(self) -> EffortPicker:
+        return self.query_one("#effort-picker", EffortPicker)
+
+    def _effort_picker_open(self) -> bool:
+        try:
+            return bool(self._effort_picker().display)
+        except Exception:
+            return False
+
+    def _hide_effort_picker(self, *, focus_input: bool = False) -> None:
+        try:
+            self._effort_picker().hide()
+        except Exception:
+            pass
+        if focus_input:
+            try:
+                self.query_one("#prompt", Input).focus()
+            except Exception:
+                pass
+
+    def _current_effort(self) -> str:
+        effort = str(CONFIG.get("reasoningEffort") or REASONING_EFFORT or "").strip().lower()
+        return "" if effort in ("default", "none", "无", "默认") else effort
+
+    def _show_effort_picker(self, model_id: str) -> None:
+        self._hide_slash_hints()
+        self._hide_file_hints()
+        self._pending_model = model_id or self._pending_model
+        self._effort_picker().set_efforts(
+            self._pending_model,
+            self._current_effort(),
+            _looks_like_reasoning_model(self._pending_model),
+        )
+        try:
+            self.set_focus(self._effort_picker().query_one("#effort-list", OptionList))
+        except Exception:
+            pass
+
+    def on_effort_picker_picked(self, event: EffortPicker.Picked) -> None:
+        event.stop()
+        self._hide_effort_picker(focus_input=True)
+        effort = event.effort or ""
+        target = self._pending_model or str(CONFIG.get("model") or "")
+        self._pending_model = ""
+        if effort != self._current_effort():
+            set_reasoning_effort(effort)
+            CONFIG["reasoningEffort"] = effort
+        switched = bool(target) and target != str(CONFIG.get("model") or "")
+        if switched:
+            self._switch_model(target)
+        bits = []
+        if switched:
+            bits.append(f"已切到模型 {target}")
+        else:
+            bits.append(f"推理等级已更新（{target}）")
+        bits.append("推理 " + effort if effort else "推理 默认(不发参数)")
+        self.run_worker(self._note("，".join(bits) + "。"))
 
     def _picker_open(self) -> bool:
         try:
@@ -2944,6 +3184,8 @@ class AgentApp(App):
                 self._hide_hist()
             if self._model_picker_open():
                 self._hide_model_picker()
+            if self._effort_picker_open():
+                self._hide_effort_picker()
         if event.value.lstrip().startswith("/"):
             try:
                 self._file_hints().hide()
@@ -3004,6 +3246,7 @@ class AgentApp(App):
                 self._picker_open()
                 or self._hist_open()
                 or self._model_picker_open()
+                or self._effort_picker_open()
             )
         if action in ("slash_next", "slash_prev"):
             if self._permit_open():
@@ -3077,6 +3320,9 @@ class AgentApp(App):
         if self._model_picker_open():
             self._model_picker().confirm()
             return
+        if self._effort_picker_open():
+            self._effort_picker().confirm()
+            return
         if self._file_hints_open():
             self._complete_at()
             return
@@ -3100,6 +3346,9 @@ class AgentApp(App):
         if self._model_picker_open():
             self._model_picker().move(1)
             return
+        if self._effort_picker_open():
+            self._effort_picker().move(1)
+            return
         if self._file_hints_open():
             self._file_hints().move(1)
             return
@@ -3117,6 +3366,9 @@ class AgentApp(App):
             return
         if self._model_picker_open():
             self._model_picker().move(-1)
+            return
+        if self._effort_picker_open():
+            self._effort_picker().move(-1)
             return
         if self._file_hints_open():
             self._file_hints().move(-1)
@@ -3145,6 +3397,9 @@ class AgentApp(App):
             return
         if self._model_picker_open() and not self._is_generating():
             self._hide_model_picker()
+            return
+        if self._effort_picker_open() and not self._is_generating():
+            self._hide_effort_picker()
             return
         if self._file_hints_open() and not self._is_generating():
             self._hide_file_hints()
@@ -3410,6 +3665,9 @@ class AgentApp(App):
 
         if model:
             part(model, f"bold {_GOLD}")
+        effort = self._current_effort()
+        if effort:
+            part(f"reason {effort}", f"bold {_YELLOW}")
         part(f"↑ {fmt_tok(inp)}")
         # cache 百分比分色:命中高显绿(省钱),低命中暗灰
         pct = _cache_pct(cache, inp)

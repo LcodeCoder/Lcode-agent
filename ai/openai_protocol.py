@@ -83,6 +83,27 @@ REQUEST_TIMEOUT = _positive_int(
     CONFIG.get("timeoutSeconds"), CONFIG.get("timeout")
 ) or 180
 
+# 推理等级:OpenAI o 系/gpt-5 的 reasoning_effort(low/medium/high)。
+# 不是所有兼容网关都认;不配置就不发,被 400 拒了会自动去掉再试一次。
+REASONING_EFFORT = str(CONFIG.get("reasoningEffort") or "").strip().lower()
+if REASONING_EFFORT in ("default", "none", "无", "默认"):
+    REASONING_EFFORT = ""
+
+
+def set_reasoning_effort(effort: str) -> str:
+    """设置推理等级并写回 ~/.lcode/config.json;空串表示不发这个参数。"""
+    global REASONING_EFFORT
+    effort = str(effort or "").strip().lower()
+    if effort in ("default", "none", "无", "默认"):
+        effort = ""
+    if effort and effort not in ("low", "medium", "high", "minimal"):
+        return REASONING_EFFORT
+    REASONING_EFFORT = effort
+    from ai.settings import save_project_config
+
+    save_project_config({"reasoningEffort": effort})
+    return REASONING_EFFORT
+
 
 def input_budget(context_length: int, max_output: int = 0) -> int:
     """上下文窗口减去输出预留,至少留 1/4 给输入。"""
@@ -251,6 +272,38 @@ def as_messages(prompt: str | list[dict]) -> list[dict]:
         if role in ("user", "assistant", "system") and content:
             out.append({"role": role, "content": content})
     return out
+
+
+def _fix_payload_400(payload: dict, body: str) -> dict | None:
+    """服务端 400 时的自动降级:去掉它不认的 reasoning 参数/换 token 字段名。"""
+    low = (body or "").lower()
+    fixed = dict(payload)
+    changed = False
+    if "reasoning" in low and ("reasoning_effort" in fixed or "reasoning" in fixed):
+        fixed.pop("reasoning_effort", None)
+        fixed.pop("reasoning", None)
+        changed = True
+    if "max_completion_tokens" in low and "max_tokens" in fixed:
+        fixed["max_completion_tokens"] = fixed.pop("max_tokens")
+        changed = True
+    return fixed if changed else None
+
+
+async def _post_stream(
+    session: aiohttp.ClientSession, url: str, payload: dict, label: str
+):
+    """POST 流式请求;400 且响应体点名了可降级的参数时,改完自动再试一次。"""
+    resp = await session.post(url, json=payload)
+    if resp.status == 400:
+        body = await resp.text()
+        fixed = _fix_payload_400(payload, body)
+        if fixed is not None:
+            resp.release()
+            resp = await session.post(url, json=fixed)
+    if resp.status != 200:
+        body = await resp.text()
+        raise RuntimeError(f"{label} 失败 HTTP {resp.status}: {body[:500]}")
+    return resp
 
 
 def _call_id_of(call: dict) -> str:
@@ -567,12 +620,12 @@ async def stream_completions(
     if tools:
         payload["tools"] = tools
         payload["tool_choice"] = "auto"
+    if REASONING_EFFORT:
+        payload["reasoning_effort"] = REASONING_EFFORT
     acc = _ToolAcc()
     last_sig = None
-    async with session.post(COMPLETIONS_URL, json=payload) as resp:
-        if resp.status != 200:
-            body = await resp.text()
-            raise RuntimeError(f"completions 失败 HTTP {resp.status}: {body[:500]}")
+    resp = await _post_stream(session, COMPLETIONS_URL, payload, "completions")
+    async with resp:
         async for obj in _iter_sse(resp):
             acc.ingest_completions(obj)
             for kind, text in _pick_stream_pieces(obj):
@@ -602,12 +655,12 @@ async def stream_responses(
     }
     if tools:
         payload["tools"] = tools
+    if REASONING_EFFORT:
+        payload["reasoning"] = {"effort": REASONING_EFFORT}
     acc = _ToolAcc()
     last_sig = None
-    async with session.post(RESPONSES_URL, json=payload) as resp:
-        if resp.status != 200:
-            body = await resp.text()
-            raise RuntimeError(f"responses 失败 HTTP {resp.status}: {body[:500]}")
+    resp = await _post_stream(session, RESPONSES_URL, payload, "responses")
+    async with resp:
         async for obj in _iter_sse(resp):
             acc.ingest_responses(obj)
             for kind, text in _pick_stream_pieces(obj):
