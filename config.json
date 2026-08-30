@@ -5,5 +5,9 @@
   "url": "https://tokenrhythm.studio/v1",
   "requestType": "responses",
   "model": "deepseek-v4-pro-0813",
+  "models": [
+    "deepseek-v4-pro-0813",
+    "deepseek-v4-flash"
+  ],
   "autoCompactPercent": 85
 }

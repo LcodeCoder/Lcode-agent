@@ -1312,7 +1312,7 @@ SLASH_COMMANDS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
     ("/changewin", "打开窗口列表选择会话，也可跟 id", ("/win", "/change-win")),
     ("/zip", "手动压缩上下文，可加保留提示", ("/compact",)),
     ("/history", "回退到某次提问前的代码和对话", ("/rewind", "/undo")),
-    ("/model", "查看或切换模型：/model <模型id>，写回 config.json", ()),
+    ("/model", "切换模型：/model 弹列表，/model <序号或id> 直接切", ()),
     ("/rename", "给当前窗口改名：/rename <新标题>", ()),
     ("/delwin", "删除一个历史窗口：/delwin <id前缀>，当前窗口不能删", ()),
     ("/export", "把当前窗口的对话导出成 Markdown 文件", ("/save",)),
@@ -1535,6 +1535,127 @@ class FileHints(Vertical):
                 line.append("  ")
                 line.append(path, style="cyan")
             self.mount(Static(line))
+
+
+class ModelPicker(Vertical):
+    """ /model 或 Ctrl+M 弹出的模型列表,选一个立即切换。"""
+
+    class Picked(Message):
+        def __init__(self, model_id: str) -> None:
+            super().__init__()
+            self.model_id = model_id
+
+    DEFAULT_CSS = """
+    ModelPicker {
+        width: 1fr;
+        height: auto;
+        max-height: 14;
+        background: ansi_default;
+        display: none;
+        padding: 0 1 1 1;
+        overflow-x: hidden;
+        overflow-y: auto;
+    }
+    ModelPicker #model-head {
+        width: 1fr;
+        height: 1;
+        background: ansi_default;
+        color: grey;
+        text-wrap: nowrap;
+        overflow: hidden;
+    }
+    ModelPicker OptionList {
+        width: 1fr;
+        height: auto;
+        max-height: 12;
+        background: ansi_default;
+        color: grey;
+        border: none;
+        padding: 0;
+        overflow-x: hidden;
+    }
+    ModelPicker OptionList:focus {
+        background: ansi_default;
+        background-tint: ansi_default;
+        border: none;
+    }
+    ModelPicker OptionList > .option-list--option-highlighted {
+        color: #f5d90a;
+        background: ansi_default;
+        text-style: bold;
+    }
+    ModelPicker OptionList:focus > .option-list--option-highlighted {
+        color: #f5d90a;
+        background: ansi_default;
+        text-style: bold;
+    }
+    ModelPicker OptionList > .option-list--option-hover {
+        background: ansi_default;
+        color: #fff6b0;
+    }
+    """
+
+    def __init__(self, **kwargs) -> None:
+        super().__init__(**kwargs)
+        self._models: list[str] = []
+
+    def compose(self) -> ComposeResult:
+        yield Static(
+            Text.from_markup(f"[bold {_GOLD}]▎[/]选择模型    ↑↓ 移动  回车切换  Esc取消"),
+            id="model-head",
+        )
+        yield OptionList(id="model-list", compact=True)
+
+    def _listing(self) -> OptionList:
+        return self.query_one("#model-list", OptionList)
+
+    def set_models(self, models: list[str], current: str) -> None:
+        self._models = list(models)
+        options: list[Option] = []
+        for m in self._models:
+            label = Text()
+            if m == current:
+                label.append("● ", style=f"bold {_GOLD}")
+                label.append(m, style=f"bold {_GOLD}")
+            else:
+                label.append("  ")
+                label.append(m, style="cyan")
+            options.append(Option(label, id=m))
+        listing = self._listing()
+        if options:
+            listing.set_options(options)
+            listing.highlighted = (
+                self._models.index(current) if current in self._models else 0
+            )
+        else:
+            listing.clear_options()
+        self.display = True
+
+    def hide(self) -> None:
+        self.display = False
+        try:
+            self._listing().clear_options()
+        except Exception:
+            pass
+
+    def confirm(self) -> None:
+        try:
+            self._listing().action_select()
+        except Exception:
+            pass
+
+    def move(self, delta: int) -> None:
+        listing = self._listing()
+        if delta > 0:
+            listing.action_cursor_down()
+        elif delta < 0:
+            listing.action_cursor_up()
+
+    def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
+        event.stop()
+        mid = event.option_id or (event.option.id if event.option else "")
+        if mid:
+            self.post_message(self.Picked(mid))
 
 
 class SessionPicker(Vertical):
@@ -1948,6 +2069,7 @@ class AgentApp(App):
     BINDINGS = [
         Binding("escape", "interrupt", "打断", show=False, priority=True),
         Binding("ctrl+c", "interrupt_or_quit", "打断", show=False, priority=True),
+        Binding("ctrl+m", "pick_model", "切模型", show=True, priority=True),
         Binding("tab", "slash_complete", show=False, priority=True),
         Binding("down", "slash_next", show=False, priority=True),
         Binding("up", "slash_prev", show=False, priority=True),
@@ -2129,6 +2251,7 @@ class AgentApp(App):
             yield CommandHints(id="slash-hints")
             yield FileHints(id="file-hints")
             yield SessionPicker(id="win-picker")
+            yield ModelPicker(id="model-picker")
             yield HistoryPicker(id="hist-picker")
             yield RunStatus(id="run-status")
             yield Input(placeholder="Ask the Lcode something, then Enter, bro.", id="prompt")
@@ -2250,6 +2373,7 @@ class AgentApp(App):
         self._hide_slash_hints()
         self._hide_picker()
         self._hide_hist()
+        self._hide_model_picker()
         if prompt.startswith("/"):
             self._slash(prompt)
             return
@@ -2313,15 +2437,21 @@ class AgentApp(App):
             self._show_history_picker(rows)
             return
         if cmd in ("/model",):
-            if not arg.strip():
-                current = str(CONFIG.get("model") or "")
-                await self._note(f"当前模型: {current or '（未配置）'}。切换: /model <模型id>")
+            models = self._model_list()
+            arg = arg.strip()
+            if not arg:
+                # 弹出模型列表,↑↓ 回车切换
+                self._show_model_picker()
                 return
-            name = set_model(arg.strip())
-            CONFIG["model"] = name
-            self._load_model_limits()
-            self._refresh_footer_meta()
-            await self._note(f"已切到模型 {name}，写回 config.json。")
+            if arg.isdigit() and 1 <= int(arg) <= len(models):
+                name = models[int(arg) - 1]
+            else:
+                name = arg  # 直接给 id,不在列表里也允许切
+            if name == str(CONFIG.get("model") or ""):
+                await self._note(f"当前就是这个模型: {name}")
+                return
+            self._switch_model(name)
+            await self._note(f"已切到模型 {name}，写回 ~/.lcode/config.json。")
             return
         if cmd in ("/rename",):
             if not arg.strip():
@@ -2558,6 +2688,64 @@ class AgentApp(App):
     def _picker(self) -> SessionPicker:
         return self.query_one("#win-picker", SessionPicker)
 
+    def _model_picker(self) -> ModelPicker:
+        return self.query_one("#model-picker", ModelPicker)
+
+    def _model_picker_open(self) -> bool:
+        try:
+            return bool(self._model_picker().display)
+        except Exception:
+            return False
+
+    def _hide_model_picker(self, *, focus_input: bool = False) -> None:
+        try:
+            self._model_picker().hide()
+        except Exception:
+            pass
+        if focus_input:
+            try:
+                self.query_one("#prompt", Input).focus()
+            except Exception:
+                pass
+
+    def _model_list(self) -> list[str]:
+        """config 里的 models 列表;没配就把当前模型兜底成唯一一项。"""
+        raw = CONFIG.get("models")
+        out: list[str] = []
+        if isinstance(raw, list):
+            out = [str(m).strip() for m in raw if str(m).strip()]
+        current = str(CONFIG.get("model") or "").strip()
+        if current and current not in out:
+            out.insert(0, current)
+        return out
+
+    def _show_model_picker(self) -> None:
+        self._hide_slash_hints()
+        self._hide_file_hints()
+        picker = self._model_picker()
+        picker.set_models(self._model_list(), str(CONFIG.get("model") or ""))
+        try:
+            self.set_focus(picker.query_one("#model-list", OptionList))
+        except Exception:
+            pass
+
+    def action_pick_model(self) -> None:
+        if not self._is_generating() and not self._model_picker_open():
+            self._show_model_picker()
+
+    def _switch_model(self, name: str) -> None:
+        set_model(name)
+        CONFIG["model"] = name
+        self._load_model_limits()
+        self._refresh_footer_meta()
+
+    def on_model_picker_picked(self, event: ModelPicker.Picked) -> None:
+        event.stop()
+        self._hide_model_picker(focus_input=True)
+        if event.model_id and event.model_id != CONFIG.get("model"):
+            self._switch_model(event.model_id)
+            self.run_worker(self._note(f"已切到模型 {event.model_id}。"))
+
     def _picker_open(self) -> bool:
         try:
             return bool(self._picker().display)
@@ -2754,6 +2942,8 @@ class AgentApp(App):
                 self._hide_picker()
             if self._hist_open():
                 self._hide_hist()
+            if self._model_picker_open():
+                self._hide_model_picker()
         if event.value.lstrip().startswith("/"):
             try:
                 self._file_hints().hide()
@@ -2810,7 +3000,11 @@ class AgentApp(App):
         if action == "confirm_overlay":
             if self._permit_open():
                 return False
-            return self._picker_open() or self._hist_open()
+            return (
+                self._picker_open()
+                or self._hist_open()
+                or self._model_picker_open()
+            )
         if action in ("slash_next", "slash_prev"):
             if self._permit_open():
                 return False
@@ -2826,6 +3020,9 @@ class AgentApp(App):
             return
         if self._picker_open():
             self._picker().confirm()
+            return
+        if self._model_picker_open():
+            self._model_picker().confirm()
 
     def action_toggle_perm_mode(self) -> None:
         nxt = "pass" if self._perm_mode == "ask" else "ask"
@@ -2877,6 +3074,9 @@ class AgentApp(App):
         if self._picker_open():
             self._picker().confirm()
             return
+        if self._model_picker_open():
+            self._model_picker().confirm()
+            return
         if self._file_hints_open():
             self._complete_at()
             return
@@ -2897,6 +3097,9 @@ class AgentApp(App):
         if self._picker_open():
             self._picker().move(1)
             return
+        if self._model_picker_open():
+            self._model_picker().move(1)
+            return
         if self._file_hints_open():
             self._file_hints().move(1)
             return
@@ -2911,6 +3114,9 @@ class AgentApp(App):
             return
         if self._picker_open():
             self._picker().move(-1)
+            return
+        if self._model_picker_open():
+            self._model_picker().move(-1)
             return
         if self._file_hints_open():
             self._file_hints().move(-1)
@@ -2936,6 +3142,9 @@ class AgentApp(App):
             return
         if self._picker_open():
             self._hide_picker(focus_input=True)
+            return
+        if self._model_picker_open() and not self._is_generating():
+            self._hide_model_picker()
             return
         if self._file_hints_open() and not self._is_generating():
             self._hide_file_hints()
