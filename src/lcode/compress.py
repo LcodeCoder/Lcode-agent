@@ -5,8 +5,8 @@
 
 from __future__ import annotations
 
-from ai.openai_protocol import ask
-from ai.store import Store, _est_tokens
+from lcode.protocol import ask
+from lcode.store import Store, _est_tokens
 
 _SUMMARIZE_HINT = (
     "把下面的对话和旧摘要压缩成后续助手必须记住的上下文。"

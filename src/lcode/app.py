@@ -1,8 +1,9 @@
 """一个最小的 Textual TUI agent 骨架。
 
 运行方式:
-    uv run main.py               普通运行
-    uv run textual run main.py   开发模式(多一个 dev console)
+    uv run lcode                 普通运行
+    uv run textual run           开发模式(多一个 dev console)
+    uv run python -m lcode       等价于 lcode
 
 这个文件演示了 Textual 的五个核心概念:
     1. App 子类 = 整个应用
@@ -39,8 +40,8 @@ from textual.widgets import Button, Collapsible, Footer, Input, Label, OptionLis
 from textual.widgets.option_list import Option
 from textual.worker import get_current_worker
 
-from ai.compress import prepare_context
-from ai.openai_protocol import (
+from lcode.compress import prepare_context
+from lcode.protocol import (
     REASONING_EFFORT,
     ask_stream,
     fetch_model_limits,
@@ -48,9 +49,9 @@ from ai.openai_protocol import (
     set_model,
     set_reasoning_effort,
 )
-from ai.settings import get_permission_mode, load_runtime, save_permission_mode
-from ai.store import Store
-from ai.tools import (
+from lcode.settings import get_permission_mode, load_runtime, save_permission_mode
+from lcode.store import Store
+from lcode.tools import (
     execute_tool_async,
     looks_like_tool_args,
     normalize_tool_name,
@@ -4130,6 +4131,10 @@ class AgentApp(App):
         self._hold_queue = True
 
 
-if __name__ == "__main__":
+def main() -> None:
     # .run() 会启动事件循环、渲染界面,并一直运行到用户按 Ctrl+Q 退出
     AgentApp().run()
+
+
+if __name__ == "__main__":
+    main()

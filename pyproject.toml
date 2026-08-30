@@ -1,9 +1,29 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
 [project]
-name = "lcode"
+name = "lcode-agent"
 version = "0.1.0"
+description = "一个基于 Textual 的终端 TUI 编码 agent"
+readme = "README.md"
 requires-python = ">=3.14"
+license = { text = "MIT" }
 dependencies = [
     "aiohttp>=3.11.0",
-    "textual-dev>=1.8.0",
-    "textual[dev]>=8.2.8",
+    "textual>=8.2.8",
 ]
+
+[project.scripts]
+lcode = "lcode.app:main"
+
+[dependency-groups]
+dev = [
+    "textual-dev>=1.8.0",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/lcode"]
+
+[tool.hatch.build.targets.sdist]
+include = ["src/lcode", "README.md"]

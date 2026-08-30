@@ -19,13 +19,13 @@
 需要 Python 3.14+ 和 [uv](https://docs.astral.sh/uv/)：
 
 ```bash
-uv run main.py
+uv run lcode
 ```
 
-开发模式（带 dev console）：
+等价方式：`uv run python -m lcode`。开发模式（带 dev console）：
 
 ```bash
-uv run textual run main.py
+uv run textual run
 ```
 
 ## 配置
@@ -57,7 +57,7 @@ uv run textual run main.py
 }
 ```
 
-不需要的键可以删掉，程序会按出厂默认（仓库里的 `config.json`）补全；模型相关的改动也可以不编辑文件，直接在应用里 `/model` 切换。
+不需要的键可以删掉，程序会按出厂默认（`src/lcode/default_config.json`）补全；模型相关的改动也可以不编辑文件，直接在应用里 `/model` 切换。
 
 ## 快捷键
 
@@ -98,11 +98,16 @@ uv run textual run main.py
 
 ## 代码结构
 
+标准 src 布局，发布到 PyPI 后用户 `uv tool install lcode-agent` 即得 `lcode` 命令。
+
 ```
-main.py                TUI：气泡、工具卡片、弹层、底部栏、渲染与交互
-ai/openai_protocol.py  OpenAI 兼容协议：流式、工具调用、用量、重试降级
-ai/tools.py            内置工具实现与参数解析
-ai/store.py            SQLite 存储：消息、摘要、检查点、快照、用量
-ai/compress.py         上下文自动压缩
-ai/settings.py         配置读写与迁移（统一到 ~/.lcode/config.json）
+src/lcode/
+  app.py               TUI：气泡、工具卡片、弹层、底部栏、渲染与交互
+  protocol.py          OpenAI 兼容协议：流式、工具调用、用量、重试降级
+  tools.py             内置工具实现与参数解析
+  store.py             SQLite 存储：消息、摘要、检查点、快照、用量
+  compress.py          上下文自动压缩
+  settings.py          配置读写与迁移（统一到 ~/.lcode/config.json）
+  default_config.json  出厂默认配置（随包分发）
+  __main__.py          python -m lcode 入口
 ```

@@ -1,7 +1,7 @@
 """OpenAI 兼容协议。
 
 运行方式:
-    uv run python -m ai.openai_protocol
+    uv run python -m lcode.protocol
 
 读项目 config.json 里的 url / requestType / model 当默认值,
 用户配置统一在 ~/.lcode/config.json(url/model/apiKey 都在这一个文件)。
@@ -17,7 +17,7 @@ import json
 
 import aiohttp
 
-from ai.settings import api_key, load_runtime
+from lcode.settings import api_key, load_runtime
 
 CONFIG = load_runtime()
 
@@ -44,7 +44,7 @@ def set_model(name: str) -> str:
     if not name:
         return MODEL
     MODEL = name
-    from ai.settings import save_project_config
+    from lcode.settings import save_project_config
 
     save_project_config({"model": name})
     reset_model_limits()
@@ -124,7 +124,7 @@ def set_reasoning_effort(effort: str) -> str:
     if effort and effort not in ("low", "medium", "high", "minimal"):
         return REASONING_EFFORT
     REASONING_EFFORT = effort
-    from ai.settings import save_project_config
+    from lcode.settings import save_project_config
 
     save_project_config({"reasoningEffort": effort})
     return REASONING_EFFORT

@@ -175,21 +175,27 @@ wheels = [
 ]
 
 [[package]]
-name = "lcode"
+name = "lcode-agent"
 version = "0.1.0"
-source = { virtual = "." }
+source = { editable = "." }
 dependencies = [
     { name = "aiohttp" },
     { name = "textual" },
+]
+
+[package.dev-dependencies]
+dev = [
     { name = "textual-dev" },
 ]
 
 [package.metadata]
 requires-dist = [
     { name = "aiohttp", specifier = ">=3.11.0" },
-    { name = "textual", extras = ["dev"], specifier = ">=8.2.8" },
-    { name = "textual-dev", specifier = ">=1.8.0" },
+    { name = "textual", specifier = ">=8.2.8" },
 ]
+
+[package.metadata.requires-dev]
+dev = [{ name = "textual-dev", specifier = ">=1.8.0" }]
 
 [[package]]
 name = "linkify-it-py"

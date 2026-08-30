@@ -3,7 +3,7 @@
 用户只改这一个文件:url / model / models / apiKey / maxTokens / pricing /
 permissionMode 全在里面,dev 和打包后行为一致。缺的键启动时自动按出厂
 默认补全,打开文件就能看到所有可配置项。
-项目里的 config.json 只是出厂默认值(不含密钥,进仓库)。
+出厂默认值随包分发(src/lcode/default_config.json),不含密钥。
 旧的 secrets.json / settings.json 迁移完成后删除。
 """
 
@@ -16,7 +16,8 @@ from pathlib import Path
 HOME_DIR = Path.home() / ".lcode"
 SECRETS_PATH = HOME_DIR / "secrets.json"
 SETTINGS_PATH = HOME_DIR / "settings.json"
-PROJECT_CONFIG = Path(__file__).parent.parent / "config.json"
+# 出厂默认值:随包分发,dev 和安装后都读这一份
+PROJECT_CONFIG = Path(__file__).with_name("default_config.json")
 # 唯一的用户配置点:模型、密钥都改这里,dev/打包一致
 USER_CONFIG = HOME_DIR / "config.json"
 
@@ -62,7 +63,7 @@ def _migrate_key_from_git(secrets: dict) -> dict:
     """
     import subprocess
 
-    root = PROJECT_CONFIG.parent
+    root = Path.cwd()
     try:
         log = subprocess.check_output(
             ["git", "log", "--format=%H", "--", "config.json"],
