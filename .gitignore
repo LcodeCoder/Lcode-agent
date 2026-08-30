@@ -5,3 +5,4 @@ __pycache__/
 .env
 secrets.json
 _tmp_*.py
+.idea/
