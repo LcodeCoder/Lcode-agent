@@ -3265,7 +3265,13 @@ class AgentApp(App):
         if action in ("slash_next", "slash_prev"):
             if self._permit_open():
                 return False
-            if self._hist_open() or self._picker_open() or self._slash_open():
+            if (
+                self._hist_open()
+                or self._picker_open()
+                or self._model_picker_open()
+                or self._effort_picker_open()
+                or self._slash_open()
+            ):
                 return True
             focused = self.focused
             return bool(focused is not None and getattr(focused, "id", None) == "prompt")
