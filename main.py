@@ -1661,13 +1661,14 @@ class ModelPicker(Vertical):
             self.post_message(self.Picked(mid))
 
 
-# 推理等级选项:(值, 展示名, 说明);"" 表示不发参数,由服务端自己决定
-_EFFORT_OPTIONS: tuple[tuple[str, str, str], ...] = (
-    ("", "默认", "不发参数，由服务端自己决定"),
-    ("low", "低", "快，省 token"),
-    ("medium", "中", "均衡"),
-    ("high", "高", "慢，推理更深"),
-)
+# 等级名用协议原值,说明给人看;"" 即 default,不发参数
+_EFFORT_DESC: dict[str, str] = {
+    "": "服务端自己决定",
+    "low": "快，省 token",
+    "medium": "均衡",
+    "high": "慢，推理更深",
+    "minimal": "最快",
+}
 
 # 启发式:模型 id 长这样的多半是推理模型(o3/gpt-5/R1/QwQ/thinking…)
 _REASONING_HINT = re.compile(
@@ -1750,41 +1751,43 @@ class EffortPicker(Vertical):
         return self.query_one("#effort-list", OptionList)
 
     def set_efforts(
-        self, model_id: str, current: str, detected: bool | None
+        self,
+        model_id: str,
+        current: str,
+        detected: bool,
+        levels: list[str] | None = None,
     ) -> None:
-        """detected: True=疑似推理模型 False=看不出来 None=未知。"""
+        """levels 是 /models 元数据里拿到的支持等级;空则用标准四档兜底。"""
         head = self.query_one("#effort-head", Static)
         line = Text()
         line.append("▎", style=f"bold {_GOLD}")
         line.append(f"{model_id} ", style=f"bold {_GOLD}")
-        if detected:
+        if levels:
+            line.append("支持的推理等级（来自 /models）    ", style="dim")
+        elif detected:
             line.append("疑似推理模型，选推理等级    ", style="dim")
         else:
-            line.append("选推理等级（看不出来的就选默认）    ", style="dim")
+            line.append("选推理等级（看不出来的就选 default）    ", style="dim")
         line.append("↑↓ 移动  回车确定  Esc跳过", style="dim")
         head.update(line)
-        self._values = [v for v, _, _ in _EFFORT_OPTIONS]
+        known = levels or ["low", "medium", "high"]
+        self._values = [""] + [v for v in known if v in _EFFORT_DESC and v]
         options: list[Option] = []
         highlight = 0
-        for i, (value, name, desc) in enumerate(_EFFORT_OPTIONS):
+        for i, value in enumerate(self._values):
+            name = value or "default"
             label = Text()
             chosen = value == current
             if chosen:
                 label.append("● ", style=f"bold {_GOLD}")
-                label.append(f"{name:<4}", style=f"bold {_GOLD}")
+                label.append(f"{name:<8}", style=f"bold {_GOLD}")
             else:
                 label.append("  ")
-                label.append(f"{name:<4}", style="cyan")
-            label.append(desc, style="dim")
-            options.append(Option(label, id=value or "default"))
+                label.append(f"{name:<8}", style="cyan")
+            label.append(_EFFORT_DESC.get(value, ""), style="dim")
+            options.append(Option(label, id=name))
             if chosen:
                 highlight = i
-        if not current and detected:
-            # 疑似推理模型又没设过:默认停在「高」上
-            highlight = next(
-                (i for i, (v, _, _) in enumerate(_EFFORT_OPTIONS) if v == "high"),
-                highlight,
-            )
         listing = self._listing()
         listing.set_options(options)
         listing.highlighted = highlight
@@ -2616,17 +2619,16 @@ class AgentApp(App):
             return
         if cmd in ("/effort", "/reasoning"):
             arg2 = arg.strip().lower()
-            alias = {"低": "low", "中": "medium", "高": "high", "默认": "", "default": "", "none": ""}
-            if arg2 in ("low", "medium", "high") or arg2 in alias:
-                picked = alias.get(arg2, arg2)
+            if arg2 in ("low", "medium", "high", "minimal", "default", "none"):
+                picked = "" if arg2 in ("default", "none") else arg2
                 if picked != self._current_effort():
                     set_reasoning_effort(picked)
                     CONFIG["reasoningEffort"] = picked
                 await self._note(
-                    f"推理等级: {'默认(不发参数)' if not picked else picked}。"
+                    f"reasoning effort: {picked or 'default'}{'（不发参数）' if not picked else ''}。"
                 )
                 return
-            self._show_effort_picker(str(CONFIG.get("model") or ""))
+            self._open_effort_picker(str(CONFIG.get("model") or ""))
             return
         if cmd in ("/rename",):
             if not arg.strip():
@@ -2922,11 +2924,10 @@ class AgentApp(App):
             return
         if mid == str(CONFIG.get("model") or ""):
             # 同一个模型也允许只改推理等级:接着弹等级选择
-            self._show_effort_picker(mid)
+            self._open_effort_picker(mid)
             return
         # 选完模型 → 链式弹出推理等级选择
-        self._pending_model = mid
-        self._show_effort_picker(mid)
+        self._open_effort_picker(mid)
 
     def _effort_picker(self) -> EffortPicker:
         return self.query_one("#effort-picker", EffortPicker)
@@ -2952,19 +2953,34 @@ class AgentApp(App):
         effort = str(CONFIG.get("reasoningEffort") or REASONING_EFFORT or "").strip().lower()
         return "" if effort in ("default", "none", "无", "默认") else effort
 
-    def _show_effort_picker(self, model_id: str) -> None:
+    def _show_effort_picker(
+        self, model_id: str, levels: list[str] | None = None
+    ) -> None:
         self._hide_slash_hints()
         self._hide_file_hints()
         self._pending_model = model_id or self._pending_model
+        detected = bool(levels) or _looks_like_reasoning_model(self._pending_model)
         self._effort_picker().set_efforts(
             self._pending_model,
             self._current_effort(),
-            _looks_like_reasoning_model(self._pending_model),
+            detected,
+            levels,
         )
         try:
             self.set_focus(self._effort_picker().query_one("#effort-list", OptionList))
         except Exception:
             pass
+
+    @work
+    async def _open_effort_picker(self, model_id: str) -> None:
+        """先问 /models 拿这个模型支持的推理等级,拿不到就走启发式。"""
+        levels: list[str] = []
+        try:
+            info = await fetch_model_limits(model_id)
+            levels = [str(x) for x in (info.get("reasoning_levels") or [])]
+        except Exception:
+            levels = []
+        self._show_effort_picker(model_id, levels)
 
     def on_effort_picker_picked(self, event: EffortPicker.Picked) -> None:
         event.stop()
@@ -2983,7 +2999,7 @@ class AgentApp(App):
             bits.append(f"已切到模型 {target}")
         else:
             bits.append(f"推理等级已更新（{target}）")
-        bits.append("推理 " + effort if effort else "推理 默认(不发参数)")
+        bits.append(f"reasoning {effort or 'default'}")
         self.run_worker(self._note("，".join(bits) + "。"))
 
     def _picker_open(self) -> bool:

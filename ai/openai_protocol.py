@@ -57,6 +57,31 @@ def reset_model_limits() -> None:
     _model_limits_cache = None
 
 
+_KNOWN_EFFORTS = ("low", "medium", "high", "minimal")
+
+
+def _reasoning_levels_of(hit: dict) -> list[str]:
+    """从 /models 的模型元数据里抠支持的推理等级。
+
+    没有标准字段;认两种:显式等级列表(reasoning_efforts / reasoning_levels),
+    和 OpenRouter 风格的 supported_parameters 含 reasoning_effort(按 low/medium/high 算)。
+    拿不到就返回空,调用方走启发式。
+    """
+    for key in ("reasoning_efforts", "reasoning_levels", "efforts"):
+        raw = hit.get(key)
+        if isinstance(raw, list):
+            levels = [str(x).strip().lower() for x in raw if str(x).strip()]
+            known = [x for x in _KNOWN_EFFORTS if x in levels]
+            if known:
+                return known
+    params = hit.get("supported_parameters")
+    if isinstance(params, list):
+        names = {str(x).strip().lower() for x in params}
+        if "reasoning_effort" in names or "reasoning" in names:
+            return ["low", "medium", "high"]
+    return []
+
+
 def headers() -> dict:
     return {
         "Authorization": f"Bearer {api_key()}",
@@ -125,6 +150,7 @@ async def fetch_model_limits(model: str | None = None) -> dict:
         "context_length": 0,
         "max_output": 0,
         "input_budget": DEFAULT_INPUT_BUDGET,
+        "reasoning_levels": [],
     }
     if not BASE_URL:
         _model_limits_cache = info
@@ -161,6 +187,7 @@ async def fetch_model_limits(model: str | None = None) -> dict:
             hit.get("max_tokens"),
         )
         info["input_budget"] = input_budget(info["context_length"], info["max_output"])
+        info["reasoning_levels"] = _reasoning_levels_of(hit)
     _model_limits_cache = info
     return info
 
