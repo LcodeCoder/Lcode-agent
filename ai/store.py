@@ -12,7 +12,7 @@ import json
 import sqlite3
 import time
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 DB_PATH = Path.home() / ".lcode" / "lcode.db"
@@ -135,6 +135,10 @@ class Store:
             CREATE TABLE IF NOT EXISTS snapshot_blob (
               id      TEXT PRIMARY KEY,
               content BLOB NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS todo (
+              project_path TEXT PRIMARY KEY,
+              data         TEXT NOT NULL DEFAULT '[]'
             );
             """
         )
@@ -335,6 +339,56 @@ class Store:
             int(row["tokens_cache"] or 0),
         )
 
+    def rename_session(self, session_id: str, title: str) -> None:
+        title = " ".join((title or "").strip().split())[:40]
+        if not title:
+            return
+        self._conn.execute(
+            "UPDATE session SET title=?, updated_at=? WHERE id=?",
+            (title, int(time.time()), session_id),
+        )
+        self._conn.commit()
+
+    def delete_session(self, session_id: str) -> None:
+        """删掉整个窗口:消息、检查点、快照文件一起清,blob 引用计数回收。"""
+        rows = self._conn.execute(
+            "SELECT id FROM checkpoint WHERE session_id=?", (session_id,)
+        ).fetchall()
+        for row in rows:
+            self._conn.execute(
+                "DELETE FROM snapshot_file WHERE checkpoint_id=?", (str(row["id"]),)
+            )
+        self._conn.execute("DELETE FROM checkpoint WHERE session_id=?", (session_id,))
+        self._conn.execute("DELETE FROM message WHERE session_id=?", (session_id,))
+        self._conn.execute("DELETE FROM session WHERE id=?", (session_id,))
+        self._gc_blobs()
+        self._conn.commit()
+        if session_id == self._session_id:
+            self._session_id = None
+            self._messages = []
+            self._summary = ""
+            self._summarized_until = 0
+
+    def save_todos(self, project_path: str, todos: list) -> None:
+        data = json.dumps(todos, ensure_ascii=False)
+        self._conn.execute(
+            "INSERT OR REPLACE INTO todo (project_path, data) VALUES (?, ?)",
+            (project_path, data),
+        )
+        self._conn.commit()
+
+    def load_todos(self, project_path: str) -> list:
+        row = self._conn.execute(
+            "SELECT data FROM todo WHERE project_path=?", (project_path,)
+        ).fetchone()
+        if not row:
+            return []
+        try:
+            data = json.loads(str(row["data"] or "[]"))
+        except (TypeError, json.JSONDecodeError):
+            return []
+        return data if isinstance(data, list) else []
+
     def touch(self, session_id: str) -> None:
         self._conn.execute(
             "UPDATE session SET updated_at=? WHERE id=?",
@@ -417,6 +471,27 @@ class Store:
             )
             for r in rows
         ]
+
+    def merge_message_meta(self, session_id: str, message_id: int, patch: dict) -> None:
+        """往已有消息的 meta 里合并几个字段(如附加图片的文件名)。"""
+        row = self._conn.execute(
+            "SELECT meta FROM message WHERE id=? AND session_id=?",
+            (message_id, session_id),
+        ).fetchone()
+        if not row:
+            return
+        meta = _meta_dict(str(row["meta"] or ""))
+        meta.update(patch)
+        packed = json.dumps(meta, ensure_ascii=False)
+        self._conn.execute(
+            "UPDATE message SET meta=? WHERE id=?", (packed, message_id)
+        )
+        self._conn.commit()
+        if session_id == self._session_id:
+            for i, msg in enumerate(self._messages):
+                if msg.id == message_id:
+                    self._messages[i] = replace(msg, meta=packed)
+                    break
 
     def list_messages(self, session_id: str) -> list[Message]:
         if session_id == self._session_id:

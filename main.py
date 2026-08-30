@@ -13,8 +13,10 @@
 """
 
 import asyncio
+import base64
 import json
 import math
+import re
 import time
 from pathlib import Path
 
@@ -27,6 +29,7 @@ from textual import work
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.events import Click
 from textual.message import Message
 from textual.reactive import reactive
 from textual.screen import ModalScreen
@@ -37,7 +40,12 @@ from textual.widgets.option_list import Option
 from textual.worker import get_current_worker
 
 from ai.compress import prepare_context
-from ai.openai_protocol import ask_stream, fetch_model_limits
+from ai.openai_protocol import (
+    ask_stream,
+    fetch_model_limits,
+    reset_model_limits,
+    set_model,
+)
 from ai.settings import get_permission_mode, load_runtime, save_permission_mode
 from ai.store import Store
 from ai.tools import (
@@ -49,13 +57,37 @@ from ai.tools import (
     permit_preview,
     pretty_stream_text,
     preview_tool_arguments,
+    set_todo_hook,
+    set_todos,
     set_write_hook,
+    terminate_running_tools,
     tool_is_sensitive,
     tool_result_summary,
     tool_title,
 )
 
 CONFIG = load_runtime()
+
+# 请求失败自动重试总次数;每次失败在输入框上方红字显示错误和 重试 n/10
+_RETRY_TOTAL = 10
+
+# 每百万 token 的单价(美元),config.json 里可配:
+# "pricing": {"input": 0.3, "output": 1.2, "cacheRead": 0.03}
+_PRICING = CONFIG.get("pricing") if isinstance(CONFIG.get("pricing"), dict) else {}
+
+# @补全扫描项目文件时的上限,防止巨大仓库拖慢输入
+_AT_SCAN_CAP = 8000
+_AT_MATCH_CAP = 8
+_IMAGE_SUFFIXES = (".png", ".jpg", ".jpeg", ".webp", ".gif")
+_MIME = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+}
+# 图片 data 落库的 base64 总量上限;超了只存文件名
+_IMG_PERSIST_CAP = 3 * 1024 * 1024
 
 
 def _est_tokens(text: str) -> int:
@@ -152,6 +184,52 @@ def _clip_tool_context(name: str, result: str) -> str:
         + f"\n…(中间省略 {omitted} 字,完整结果太长;需要更多请用 offset/limit 再读)…\n"
         + result[-_TOOL_CONTEXT_TAIL:]
     )
+
+
+_SKIP_DIR_NAMES = {".git", "__pycache__", ".venv", "node_modules", ".lcode", ".idea"}
+
+
+def _project_files() -> list[str]:
+    """项目里的相对路径文件列表,@补全用;目录太深就截断。"""
+    out: list[str] = []
+    root = Path.cwd()
+    stack = [root]
+    while stack and len(out) < _AT_SCAN_CAP:
+        current = stack.pop()
+        try:
+            entries = sorted(current.iterdir(), key=lambda p: p.name)
+        except OSError:
+            continue
+        for entry in entries:
+            if entry.name.startswith(".") or entry.name in _SKIP_DIR_NAMES:
+                continue
+            if entry.is_dir():
+                stack.append(entry)
+            else:
+                try:
+                    out.append(str(entry.relative_to(root)).replace("\\", "/"))
+                except ValueError:
+                    continue
+            if len(out) >= _AT_SCAN_CAP:
+                break
+    return out
+
+
+def _at_matches(typed: str) -> tuple[str, list[str]]:
+    """从输入末尾抠出 @token,返回 (前缀, 匹配的文件路径)。不是 @补全就返回 ("", [])。"""
+    m = re.search(r"@([^\s@]*)$", typed or "")
+    if not m:
+        return "", []
+    prefix = m.group(1).lower()
+    if len(prefix) < 1:
+        return "", []
+    files = getattr(_at_matches, "_cache", None)
+    now = time.monotonic()
+    if files is None or now - files[0] > 20:
+        files = (now, _project_files())
+        _at_matches._cache = files
+    hits = [f for f in files[1] if prefix in f.lower()][:_AT_MATCH_CAP]
+    return prefix, hits
 
 
 _TOOLS_TOKENS_CACHE = -1
@@ -254,25 +332,37 @@ _LETTERS: dict[str, list[str]] = {
 _YELLOW = "#f5d90a"
 _GREY = "#7a7f8a"
 
-# 灯笼:黄纸椭圆、红帽红穗,中间两边宽、上下略收。
+# 灯笼:照参考图重画——圆顶红盖、椭圆鼓身、弧形红肋、底下一排流苏 + 黄色长尾。
 _RED = "#e33333"
 _GOLD = "#f5d90a"
 _LANTERN: list[str] = [
-    "        ║        ",
-    "       ███       ",
-    "     ▼▼▼▼▼▼▼     ",
-    "   █▀▀▀▀▀▀▀▀▀█   ",
-    "  ██│█│█│█│█│██  ",
-    " ███│█│█│█│█│███ ",
-    " ███│█│█│█│█│███ ",
-    " ███│█│█│█│█│███ ",
-    "  ██│█│█│█│█│██  ",
-    "   █▄▄▄▄▄▄▄▄▄█   ",
-    "     ▼▼▼▼▼▼▼     ",
-    "     │││││││     ",
-    "        ║        ",
-    "       ═╩═       ",
-    "        ║        ",
+    "             ║",
+    "             ║",
+    "            ▄█▄",
+    "          ▄█████▄",
+    "        ▼▼▼▼▼▼▼▼▼▼▼",
+    "      ███│█│███│█│███",
+    "    ████│█│█████│█│████",
+    "  ████│██│███████│██│████",
+    " ████│███│███████│███│████",
+    " ████│███│███████│███│████",
+    " ███│███│█████████│███│███",
+    " ████│███│███████│███│████",
+    " ████│███│███████│███│████",
+    "  ████│██│███████│██│████",
+    "  ████│██│███████│██│████",
+    "    ████│█│█████│█│████",
+    "      ███│█│███│█│███",
+    "     ▼▼▼▼▼▼▼▼▼▼▼▼▼▼▼▼▼",
+    "         █████████",
+    "       │││││││││││││",
+    "       │││││││││││││",
+    "         │││││││││",
+    "            ▄█▄",
+    "             ║",
+    "             ║",
+    "             ║",
+    "            ▀█▀",
 ]
 _GOLD_DIM = "#8a6a08"
 _GOLD_LIT = "#fff3a0"
@@ -282,6 +372,17 @@ _PAPER_DIM = "#c48a12"
 _PAPER_LIT = "#ffe14a"
 _RIB_DIM = "#8a5a08"
 _RIB_LIT = "#d4a01a"
+
+# 灯笼结构行号:颜色和摆动逻辑按段处理
+_LANTERN_W = 27
+_L_HANGER = (0, 1)
+_L_CAP = (2, 3)
+_L_TRIM = (4, 17)
+_L_BODY = range(5, 17)
+_L_BAND = 18
+_L_FRINGE = (19, 20, 21)
+_L_KNOT = 22
+_L_TAIL = (23, 24, 25, 26)
 
 
 def _lcode_word() -> Text:
@@ -317,32 +418,45 @@ def _wind_lit(t: float, row: int, col: int) -> float:
     return max(0.0, min(1.0, k))
 
 
-def _lantern(t: float = 0.0) -> Text:
-    """黄椭圆灯笼:红帽红须,身子不动,纸面亮暗,底穗粗细变。"""
+def _lantern(t: float = 0.0, gust: float = 0.0) -> Text:
+    """照参考图的灯笼:红盖压边、黄纸鼓身、弧形红肋、流苏长尾。
+
+    动画:风扫纸面亮暗(不变);新增尾巴摆动,点击后的 gust 会加大摆幅。
+    """
     lamp = Text(no_wrap=True, overflow="crop")
-    last = len(_LANTERN) - 1
-    glow_all = 0.5 + 0.5 * math.sin(t * 2.4)
+    sway_speed = 1.4 + 2.5 * gust
     for i, line in enumerate(_LANTERN):
         if i:
             lamp.append("\n")
         chars = list(line)
-        if i == last:
-            chars[8] = "│" if math.sin(t * 2.05) > 0.25 else "║"
+        if i in _L_TAIL:
+            # 尾巴摆:越往下摆得越多,像挂坠;行是 rstrip 过的,先补齐宽度再移
+            reach = 0.55 * (i - 22) + 2.2 * gust
+            dx = round(math.sin(t * sway_speed) * reach)
+            dx = max(-3, min(3, dx))
+            if dx:
+                chars = list(line.ljust(_LANTERN_W))
+                shifted = [" "] * _LANTERN_W
+                for j, ch in enumerate(chars):
+                    nj = j + dx
+                    if 0 <= nj < _LANTERN_W:
+                        shifted[nj] = ch
+                chars = shifted
         for j, ch in enumerate(chars):
             if ch == " ":
                 lamp.append(" ")
                 continue
             wind = _wind_lit(t, i, j)
-            k = max(wind, glow_all)
-            if i == 0 or (i in (12, 14) and ch in "║│"):
-                # 顶绳红,底穗黄
-                if i == 0:
-                    lamp.append(ch, style=_lerp_hex(_RED_DIM, _RED_LIT, k))
-                else:
-                    lamp.append(ch, style=_lerp_hex(_GOLD_DIM, _GOLD_LIT, k))
-            elif i in (1, 2, 10, 11, 13) or ch in "▼═╩":
+            k = max(wind, 0.5 + 0.5 * math.sin(t * 2.4))
+            if i in _L_TAIL or i == _L_KNOT:
+                lamp.append(ch, style=_lerp_hex(_GOLD_DIM, _GOLD_LIT, k))
+            elif i in _L_HANGER or i in _L_CAP or i in _L_TRIM or i == _L_BAND:
                 lamp.append(ch, style=_lerp_hex(_RED_DIM, _RED_LIT, k))
-            elif ch == "│" and 4 <= i <= 8:
+            elif i in _L_FRINGE:
+                # 流苏:整排红线,亮度做一点行间相位差,像被风掀
+                k2 = max(wind, 0.5 + 0.5 * math.sin(t * 2.4 - i * 0.7))
+                lamp.append(ch, style=_lerp_hex(_RED_DIM, _RED_LIT, k2))
+            elif ch == "│":
                 lamp.append(ch, style=_lerp_hex(_RIB_DIM, _RIB_LIT, k))
             else:
                 lamp.append(ch, style=_lerp_hex(_PAPER_DIM, _PAPER_LIT, k))
@@ -359,52 +473,106 @@ def _cwd_display() -> str:
 
 
 def _lcode_mark(version: str) -> Table:
-    """版本号贴着字标上方;路径下面紧跟状态、退出键、当前模型。"""
+    """头部文字栏:品牌行、LCODE 字标、分隔线、路径、模型、操作提示。
+
+    和灯笼并排放,整体垂直居中(见 _welcome_banner)。
+    """
     brand = Text()
+    brand.append("▎", style=f"bold {_GOLD}")
     brand.append("Lcode agent", style="bold")
     brand.append(f"  v{version}", style="dim")
 
-    status = Text()
-    status.append("◆ ", style=_RED)
-    status.append("灯笼", style=f"bold {_RED}")
-    status.append("已挂好！", style=f"bold {_YELLOW}")
-    status.append("    ", style="dim")
-    status.append("Ctrl+Q 退出", style="dim")
+    cwd_line = Text()
+    cwd_line.append("◆ ", style="dim")
+    cwd_line.append(_cwd_display(), style="dim")
+
+    model_line = Text()
+    model = str(CONFIG.get("model") or "")
+    model_line.append("◆ ", style="dim")
+    model_line.append("当前模型 ", style="dim")
+    if model:
+        model_line.append(model, style=f"bold {_YELLOW}")
+    else:
+        model_line.append("（未配置）", style="dim")
+
+    help_line = Text()
+    help_line.append("◆ ", style="dim")
+    help_line.append("输入 / 看命令  ·  Ctrl+Q 退出", style="dim")
+
+    egg_line = Text()
+    egg_line.append("◆ ", style=_RED)
+    egg_line.append("点一点灯笼，讨个好彩头", style=f"{_GOLD} italic")
 
     block = Table.grid(expand=False)
     block.add_row(brand)
     block.add_row(_lcode_word())
-    block.add_row(Text())
-    block.add_row(Text(_cwd_display(), style="dim"))
-    block.add_row(status)
-    model = str(CONFIG.get("model") or "")
-    if model:
-        # "当前模型:" 是 str,Text(...) 是对象,str + Text 会报 TypeError
-        # 字重跟「中国结已挂好」一样用 bold,颜色另起一套
-        model_line = Text()
-        model_line.append("当前模型: ", style="bold cyan")
-        model_line.append(model, style=f"bold {_YELLOW}")
-        block.add_row(model_line)
+    block.add_row(Text("─" * 21, style="dim"))
+    block.add_row(cwd_line)
+    block.add_row(model_line)
+    block.add_row(help_line)
+    block.add_row(egg_line)
     return block
 
 
-def _welcome_banner(version: str, t: float = 0.0) -> RenderableType:
-    """欢迎横幅:左边字标,右边黄椭圆灯笼。"""
-    art = Table.grid(padding=(0, 3), expand=False, pad_edge=False)
-    art.add_column(vertical="top")
+def _renderable_rows(renderable: object, width: int = 64) -> int:
+    """渲染一遍数行数,给头部排版做垂直居中用。"""
+    import io
+
+    from rich.console import Console
+
+    buf = io.StringIO()
+    Console(
+        width=width, file=buf, legacy_windows=False, color_system=None
+    ).print(renderable)
+    return max(1, len(buf.getvalue().rstrip("\n").splitlines()))
+
+
+def _welcome_banner(version: str, t: float = 0.0, phrase: str = "") -> RenderableType:
+    """欢迎横幅:左边灯笼,右边文字栏,文字栏对着灯笼身子垂直居中。"""
+    lamp = _lantern(t)
+    mark = _lcode_mark(version)
+    if phrase:
+        # 彩蛋短语:盖在灯笼上方的吊绳旁,亮金色,待几秒自己消失
+        head = Text(no_wrap=True)
+        head.append(" " * 4)
+        head.append(phrase, style=f"bold {_GOLD}")
+        lamp = Text.assemble(head, Text("\n"), lamp)
+    lamp_rows = str(lamp.plain).count("\n") + 1
+    mark_rows = _renderable_rows(mark)
+    pad = max(0, (lamp_rows - mark_rows) // 2)
+    stack = Table.grid(expand=False)
+    stack.add_column()
+    for _ in range(pad):
+        stack.add_row(Text(""))
+    stack.add_row(mark)
+    art = Table.grid(padding=(0, 4), expand=False, pad_edge=False)
     art.add_column(vertical="top", no_wrap=True)
-    art.add_row(_lcode_mark(version), _lantern(t))
+    art.add_column(vertical="top")
+    art.add_row(lamp, stack)
     return art
 
 
 class Hero(Static):
-    """欢迎横幅:躺在对话流最上面,往下滚就滑走。"""
+    """欢迎横幅:躺在对话流最上面,往下滚就滑走。点灯笼有彩蛋。"""
+
+    _EGG_PHRASES = ("恭喜发财！", "大吉大利！", "码到成功！", "诸事顺遂！", "bug 退散！")
 
     def on_mount(self) -> None:
         self._t0 = time.monotonic()
+        self._gust = 0.0        # 点击后的风,越点越大摆幅
+        self._phrase = ""
+        self._phrase_until = 0.0
         version = getattr(self.app, "VERSION", "0.0.0")
         self.update(_welcome_banner(version, 0.0))
         self.set_interval(0.08, self._tick)
+
+    def on_click(self, event: Click) -> None:
+        # 点灯笼:起风 + 冒一句彩蛋;点别处只起风
+        import random
+
+        self._gust = min(2.0, self._gust + 1.0)
+        self._phrase = random.choice(self._EGG_PHRASES)
+        self._phrase_until = time.monotonic() + 2.4
 
     def _tick(self) -> None:
         # 滚出视口就别再重绘,省刷新
@@ -413,7 +581,12 @@ class Hero(Static):
             if parent.scroll_offset.y >= max(1, self.outer_size.height):
                 return
         version = getattr(self.app, "VERSION", "0.0.0")
-        self.update(_welcome_banner(version, time.monotonic() - self._t0))
+        self._gust = max(0.0, self._gust * 0.965 - 0.004)
+        now = time.monotonic()
+        phrase = self._phrase if now < self._phrase_until else ""
+        self.update(
+            _welcome_banner(version, now - self._t0, phrase)
+        )
 
 
 class ChatLog(VerticalScroll):
@@ -440,7 +613,8 @@ class UserTurn(Static):
 
     def __init__(self, prompt: str, **kwargs) -> None:
         body = Text()
-        body.append("您: ", style="bold cyan")
+        body.append("▎", style="bold cyan")
+        body.append("您  ", style="bold cyan")
         body.append(prompt)
         super().__init__(body, **kwargs)
 
@@ -512,7 +686,8 @@ class AgentTurn(Widget):
         background: ansi_default;
         text-wrap: wrap;
         margin: 0;
-        padding: 0;
+        padding: 0 0 0 1;
+        border-left: tall #4a4f58;
     }
     AgentTurn #tool-log {
         width: 1fr;
@@ -540,8 +715,21 @@ class AgentTurn(Widget):
         height: 1;
         background: ansi_default;
         padding: 0 1 0 0;
-        color: cyan;
+        color: #f5d90a;
         text-style: bold;
+    }
+    AgentTurn #tool-log Collapsible.tool-quiet CollapsibleTitle {
+        color: #7a7f8a;
+    }
+    AgentTurn #tool-log Collapsible.tool-quiet CollapsibleTitle:hover,
+    AgentTurn #tool-log Collapsible.tool-quiet CollapsibleTitle:focus {
+        color: #a8b0bc;
+    }
+    AgentTurn #tool-log Collapsible.tool-ok CollapsibleTitle {
+        color: #3ecf8e;
+    }
+    AgentTurn #tool-log Collapsible.tool-err CollapsibleTitle {
+        color: #ff6a6a;
     }
     AgentTurn #tool-log CollapsibleTitle:hover,
     AgentTurn #tool-log CollapsibleTitle:focus {
@@ -560,7 +748,7 @@ class AgentTurn(Widget):
     """
 
     def compose(self) -> ComposeResult:
-        yield Static(Text("Lcode:", style="bold magenta"), id="who")
+        yield Static(Text("▎Lcode", style=f"bold {_GOLD}"), id="who")
         yield Static(id="wait")
         yield Collapsible(
             Static(id="thinking-body"),
@@ -601,7 +789,7 @@ class AgentTurn(Widget):
         if cache_tokens is not None:
             self._title_cache = max(0, int(cache_tokens))
         # ↑ 本轮请求(含工具结果),cache 命中百分比,↓ 思考输出;跟底部栏同一套
-        bits = [f"思考  {elapsed:.1f}s"]
+        bits = [f"◆ 思考  {elapsed:.1f}s"]
         if self._title_in:
             bits.append(f"↑ {fmt_tok(self._title_in)}")
         pct = _cache_pct(self._title_cache, self._title_in)
@@ -745,12 +933,14 @@ class AgentTurn(Widget):
                 card = cards[i]
                 card.set_heading(title)
             else:
-                card = ToolCall(title)
+                card = ToolCall(title, name=name)
                 cards.append(card)
                 await log.mount(card)
             card.stream_preview(name, raw)
 
-    async def begin_tool(self, title: str, index: int | None = None) -> "ToolCall":
+    async def begin_tool(
+        self, title: str, index: int | None = None, name: str = ""
+    ) -> "ToolCall":
         self.query_one("#wait").display = False
         self.query_one("#who").display = True
         cards = getattr(self, "_tool_list", None)
@@ -761,7 +951,7 @@ class AgentTurn(Widget):
             card = cards[index]
             card.set_heading(title)
             return card
-        widget = ToolCall(title)
+        widget = ToolCall(title, name=name)
         cards.append(widget)
         await self.query_one("#tool-log", Vertical).mount(widget)
         return widget
@@ -792,8 +982,18 @@ def paint_tool_body(raw: str) -> Text:
     return body if raw else Text("运行中…", style="dim")
 
 
+_QUIET_TOOLS = {"read_file", "grep", "list_dir", "todo_write", "web_search", "web_fetch"}
+_FAIL_PREFIXES = (
+    "工具失败", "找不到", "超时", "不是文件", "不是目录", "文件不存在",
+    "缺少", "未知工具", "正则无效", "用户拒绝", "old_string", "无结果",
+)
+
+
 class ToolCall(Widget):
-    """一次工具调用:默认折叠,改文件时展开并高亮增删行。"""
+    """一次工具调用:默认折叠,改文件时展开并高亮增删行。
+
+    标题按状态着色:运行中金黄、成功绿勾、失败红叉、只读工具整条灰。
+    """
 
     DEFAULT_CSS = """
     ToolCall {
@@ -805,21 +1005,25 @@ class ToolCall(Widget):
     }
     """
 
-    def __init__(self, title: str, **kwargs) -> None:
+    def __init__(self, title: str, name: str = "", **kwargs) -> None:
         super().__init__(**kwargs)
         self._base_title = title
+        self._tool_name = normalize_tool_name(name)
         self._raw = ""
         self._kind = ""
         self._phase = "stream"
 
     def compose(self) -> ComposeResult:
+        classes = "tool-box tool-run"
+        if self._tool_name in _QUIET_TOOLS:
+            classes += " tool-quiet"
         yield Collapsible(
             Static(classes="tool-body"),
-            title=f"{self._base_title}  运行中…",
+            title=f"⠋ {self._base_title}  运行中…",
             collapsed=True,
             collapsed_symbol="▶",
             expanded_symbol="▼",
-            classes="tool-box",
+            classes=classes,
         )
 
     def _box(self) -> Collapsible:
@@ -834,14 +1038,29 @@ class ToolCall(Widget):
         if self._phase == "result":
             return
         try:
-            self._box().title = f"{self._base_title}  运行中…"
+            self._box().title = f"⠋ {self._base_title}  运行中…"
         except Exception:
             pass
+
+    def stream_output(self, text: str) -> None:
+        """终端跑的时候把输出实时刷进卡片;结束时 finish() 再按结果收起/展开。"""
+        if self._phase == "result":
+            return
+        self._raw = text or ""
+        box = self._box()
+        now = time.monotonic()
+        if now - getattr(self, "_preview_t", 0.0) < 0.1:
+            return
+        self._preview_t = now
+        if box.collapsed:
+            box.collapsed = False
+        self._flush()
 
     def stream_preview(self, name: str, raw_args: str) -> None:
         if self._phase == "result":
             return
         self._kind = name
+        self._tool_name = normalize_tool_name(name) or self._tool_name
         self._raw = preview_tool_arguments(name, raw_args)
         parsed = parse_tool_arguments(raw_args)
         if name and parsed:
@@ -850,7 +1069,7 @@ class ToolCall(Widget):
             except Exception:
                 pass
         box = self._box()
-        box.title = f"{self._base_title}  运行中…"
+        box.title = f"⠋ {self._base_title}  运行中…"
         key = (name or "").strip()
         expand = key in ("write", "write_file", "search_replace")
         if expand and box.collapsed:
@@ -873,7 +1092,15 @@ class ToolCall(Widget):
         self._raw = result or ""
         summary = tool_result_summary(name, self._raw)
         box = self._box()
-        box.title = f"{self._base_title}  {summary}".rstrip() if summary else self._base_title
+        head = "✓" if not self._failed() else "✗"
+        box.title = (
+            f"{head} {self._base_title}  {summary}".rstrip()
+            if summary
+            else f"{head} {self._base_title}"
+        )
+        ok = not self._failed()
+        box.remove_class("tool-run")
+        box.add_class("tool-ok" if ok else "tool-err")
         expand = False
         if name == "search_replace" and self._raw.startswith("已替换"):
             expand = True
@@ -881,11 +1108,15 @@ class ToolCall(Widget):
             self._raw.startswith("已写入") or self._raw.startswith("已覆盖")
         ):
             expand = True
-        elif self._raw.startswith("工具失败") or self._raw.startswith("找不到"):
+        elif self._failed():
             expand = True
         box.collapsed = not expand
         if expand:
             self._flush()
+
+    def _failed(self) -> bool:
+        raw = self._raw or ""
+        return any(raw.startswith(p) for p in _FAIL_PREFIXES)
 
 
 class QueueItem(Horizontal):
@@ -1083,6 +1314,11 @@ SLASH_COMMANDS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
     ("/changewin", "打开窗口列表选择会话，也可跟 id", ("/win", "/change-win")),
     ("/zip", "手动压缩上下文，可加保留提示", ("/compact",)),
     ("/history", "回退到某次提问前的代码和对话", ("/rewind", "/undo")),
+    ("/model", "查看或切换模型：/model <模型id>，写回 config.json", ()),
+    ("/rename", "给当前窗口改名：/rename <新标题>", ()),
+    ("/delwin", "删除一个历史窗口：/delwin <id前缀>，当前窗口不能删", ()),
+    ("/export", "把当前窗口的对话导出成 Markdown 文件", ("/save",)),
+    ("/img", "附加一张图片随下一条消息发给模型：/img <路径>", ("/image", "/pic")),
     ("/ask", "切换到 ask：敏感操作先问你", ()),
     ("/pass", "切换到 pass：一条龙不问", ()),
 )
@@ -1172,6 +1408,137 @@ class CommandHints(Vertical):
             self.mount(Static(line))
 
 
+def _cost_usd(inp: int, out: int, cache: int) -> float:
+    """按 config.json 的 pricing(每百万 token 美元)估成本;没配就返回 0。"""
+    if not _PRICING:
+        return 0.0
+    pin = float(_PRICING.get("input") or 0)
+    pout = float(_PRICING.get("output") or 0)
+    pcache = _PRICING.get("cacheRead")
+    if pcache is None:
+        pcache = _PRICING.get("cache_read")
+    pcache = float(pcache or 0)
+    if not (pin or pout or pcache):
+        return 0.0
+    miss = max(0, int(inp) - int(cache))
+    return (miss * pin + int(cache) * pcache + int(out) * pout) / 1_000_000
+
+
+class TodoPanel(Vertical):
+    """todo_write 的可视面板:模型列待办,这里实时画出来;没待办就整块隐藏。"""
+
+    _MARKS = (
+        ("completed", "✓", "bold #3ecf8e"),
+        ("in_progress", "→", "bold #f5d90a"),
+        ("cancelled", "x", "dim strike"),
+        ("pending", "·", "dim"),
+    )
+
+    DEFAULT_CSS = """
+    TodoPanel {
+        width: 1fr;
+        height: auto;
+        max-height: 8;
+        background: ansi_default;
+        display: none;
+        padding: 0 1;
+        overflow-x: hidden;
+        overflow-y: auto;
+    }
+    TodoPanel Static {
+        width: 1fr;
+        height: 1;
+        background: ansi_default;
+        text-wrap: nowrap;
+        overflow: hidden;
+    }
+    """
+
+    def set_todos(self, todos: list) -> None:
+        self.remove_children()
+        rows = [t for t in (todos or []) if isinstance(t, dict)]
+        self.display = bool(rows)
+        for t in rows:
+            status = str(t.get("status") or "pending")
+            mark, style = next(
+                ((m, s) for key, m, s in self._MARKS if key == status), ("·", "dim")
+            )
+            line = Text()
+            line.append(f"{mark} ", style=style)
+            line.append(str(t.get("content") or t.get("id") or ""), style=style)
+            self.mount(Static(line))
+
+
+class FileHints(Vertical):
+    """输入 @ 时弹出的项目文件补全,Tab 选中。"""
+
+    DEFAULT_CSS = """
+    FileHints {
+        width: 1fr;
+        height: auto;
+        max-height: 9;
+        background: ansi_default;
+        display: none;
+        padding: 0 1 1 1;
+        overflow-x: hidden;
+        overflow-y: auto;
+    }
+    FileHints Static {
+        width: 1fr;
+        height: 1;
+        background: ansi_default;
+        text-wrap: nowrap;
+        overflow: hidden;
+    }
+    """
+
+    def __init__(self, **kwargs) -> None:
+        super().__init__(**kwargs)
+        self._items: list[str] = []
+        self._prefix = ""
+        self._index = 0
+
+    def set_items(self, prefix: str, items: list[str]) -> None:
+        if not items:
+            self.hide()
+            return
+        self._prefix = prefix
+        self._items = items
+        if self._index >= len(items):
+            self._index = 0
+        self.display = True
+        self._render_rows()
+
+    def hide(self) -> None:
+        self._items = []
+        self._index = 0
+        self.display = False
+        self.remove_children()
+
+    def move(self, delta: int) -> None:
+        if not self._items:
+            return
+        self._index = (self._index + delta) % len(self._items)
+        self._render_rows()
+
+    def current(self) -> str:
+        if not self._items:
+            return ""
+        return self._items[self._index]
+
+    def _render_rows(self) -> None:
+        self.remove_children()
+        for i, path in enumerate(self._items):
+            line = Text()
+            if i == self._index:
+                line.append("› ", style="bold yellow")
+                line.append(path, style="bold yellow")
+            else:
+                line.append("  ")
+                line.append(path, style="cyan")
+            self.mount(Static(line))
+
+
 class SessionPicker(Vertical):
     """ /changewin 弹出的窗口列表,选一扇再切。"""
 
@@ -1232,7 +1599,10 @@ class SessionPicker(Vertical):
     """
 
     def compose(self) -> ComposeResult:
-        yield Static("选择窗口    ↑↓ 移动  回车打开  Esc取消", id="win-head")
+        yield Static(
+            Text.from_markup(f"[bold {_GOLD}]▎[/]选择窗口    ↑↓ 移动  回车打开  Esc取消"),
+            id="win-head",
+        )
         yield OptionList(id="win-list", compact=True)
 
     def set_sessions(
@@ -1358,7 +1728,10 @@ class HistoryPicker(Vertical):
         self._current: dict | None = None
 
     def compose(self) -> ComposeResult:
-        yield Static("选择回退点    ↑↓ 移动  回车  Esc取消", id="hist-head")
+        yield Static(
+            Text.from_markup(f"[bold {_GOLD}]▎[/]选择回退点    ↑↓ 移动  回车  Esc取消"),
+            id="hist-head",
+        )
         yield OptionList(id="hist-list", compact=True)
 
     def _listing(self) -> OptionList:
@@ -1553,7 +1926,7 @@ def _history_prompt(row: dict) -> Text:
 class AgentFooter(Footer):
     """底部栏:左边模型名和 token,右边仍是快捷键 / palette。"""
 
-    meta = reactive("")
+    meta = reactive(Text(""))
 
     def compose(self) -> ComposeResult:
         yield Label(self.meta, id="footer-meta")
@@ -1710,7 +2083,14 @@ class AgentApp(App):
         self._live_in = 0
         self._live_out = 0
         self._live_cache = 0
+        # 本轮已收到的官方用量累加(多轮工具调用每轮都给一份 usage)
+        self._usage_in = 0
+        self._usage_out = 0
+        self._usage_cache = 0
         self._got_official = False
+        self._retry_attempt = 0
+        self._retry_total = 0
+        self._pending_images: list[tuple[str, str]] = []
         self._current_prompt = ""
         self._waiting = False
         self._wait_timer: Timer | None = None
@@ -1746,8 +2126,10 @@ class AgentApp(App):
     def compose(self) -> ComposeResult:
         yield ChatLog(id="output")                                # 欢迎横幅在对话流里,往下滚就看不见
         with Vertical(id="composer"):
+            yield TodoPanel(id="todo-panel")
             yield QueueList(id="queue")
             yield CommandHints(id="slash-hints")
+            yield FileHints(id="file-hints")
             yield SessionPicker(id="win-picker")
             yield HistoryPicker(id="hist-picker")
             yield RunStatus(id="run-status")
@@ -1759,9 +2141,24 @@ class AgentApp(App):
         # 把键盘焦点放到输入框上,这样打开就能直接打字
         self.query_one(Input).focus()
         set_write_hook(self._on_file_write)
+        set_todo_hook(self._on_todos_changed)
+        todos = self._store.load_todos(str(Path.cwd()))
+        if todos:
+            set_todos(todos)  # 会通过 hook 画到面板上
         self._refresh_footer_meta()
         self._restore_history()
         self._load_model_limits()
+
+    def _on_todos_changed(self, todos: list) -> None:
+        """todo_write 变化:落库 + 刷新面板。"""
+        try:
+            self._store.save_todos(str(Path.cwd()), todos)
+        except Exception:
+            pass
+        try:
+            self.query_one("#todo-panel", TodoPanel).set_todos(todos)
+        except Exception:
+            pass
 
     @work
     async def _load_model_limits(self) -> None:
@@ -1786,6 +2183,11 @@ class AgentApp(App):
                 turn = None
                 pending = {}
                 await chat.mount(UserTurn(msg.content))
+                names = meta.get("images") or []
+                if names:
+                    shown = "、".join(str(n) for n in names[:6])
+                    extra = f" 等 {len(names)} 张" if len(names) > 6 else ""
+                    await chat.mount(Static(Text(f"  🖼 {shown}{extra}", style="dim")))
             elif msg.role == "assistant":
                 calls = meta.get("tool_calls") or []
                 if calls:
@@ -1801,7 +2203,7 @@ class AgentApp(App):
                         raw = str(fn.get("arguments") or call.get("arguments") or "{}")
                         args = parse_tool_arguments(raw)
                         title = tool_title(name, args) if name else f"tool {i}"
-                        card = await turn.begin_tool(title)
+                        card = await turn.begin_tool(title, name=name)
                         card.stream_preview(name, raw)
                         cid = str(call.get("id") or fn.get("id") or "")
                         if cid:
@@ -1836,6 +2238,10 @@ class AgentApp(App):
     # Input.Submitted 表示用户在输入框按了回车。
     def on_input_submitted(self, event: Input.Submitted) -> None:
         prompt = event.value.strip()          # event.value 是输入框当前内容
+        if self._file_hints_open():
+            # @补全开着,回车先选中高亮的文件;补完带空格,再按回车才发送
+            self._complete_at()
+            return
         if self._slash_open() and " " not in prompt:
             picked = self._slash_menu().current_cmd()
             if picked:
@@ -1869,6 +2275,7 @@ class AgentApp(App):
                 self.action_interrupt()
             self._session_stack.append(self._session_id)
             self._session_id = self._store.create_session()
+            self._pending_images = []
             self._committed_in = 0
             self._committed_out = 0
             self._committed_cache = 0
@@ -1907,6 +2314,42 @@ class AgentApp(App):
                 return
             self._show_history_picker(rows)
             return
+        if cmd in ("/model",):
+            if not arg.strip():
+                current = str(CONFIG.get("model") or "")
+                await self._note(f"当前模型: {current or '（未配置）'}。切换: /model <模型id>")
+                return
+            name = set_model(arg.strip())
+            CONFIG["model"] = name
+            self._load_model_limits()
+            self._refresh_footer_meta()
+            await self._note(f"已切到模型 {name}，写回 config.json。")
+            return
+        if cmd in ("/rename",):
+            if not arg.strip():
+                await self._note("用法: /rename <新标题>")
+                return
+            self._store.rename_session(self._session_id, arg)
+            await self._note(f"已改名为「{' '.join(arg.split())[:40]}」。")
+            return
+        if cmd in ("/delwin",):
+            target, err = self._resolve_session_id(arg.strip())
+            if not target:
+                await self._note(err or "用法: /delwin <id前缀或标题>")
+                return
+            if target == self._session_id:
+                await self._note("当前窗口不能删，先 /changewin 切走。")
+                return
+            self._store.delete_session(target)
+            await self._note(f"已删除窗口 {target[:8]}。")
+            return
+        if cmd in ("/export", "/save"):
+            path = await self._export_markdown(arg.strip())
+            await self._note(f"已导出: {path}" if path else "导出失败。")
+            return
+        if cmd in ("/img", "/image", "/pic"):
+            await self._attach_image(arg.strip())
+            return
         if cmd == "/ask":
             self._set_perm_mode("ask")
             await self._note("已切到 ask：改文件和终端会先问你。Shift+Tab 也可切换。")
@@ -1915,7 +2358,75 @@ class AgentApp(App):
             self._set_perm_mode("pass")
             await self._note("已切到 pass：一条龙，不再询问。Shift+Tab 也可切换。")
             return
-        await self._note("未知命令。可用: /new  /changewin  /zip  /history  /ask  /pass")
+        await self._note(
+            "未知命令。可用: /new /changewin /zip /history /model /rename /delwin /export /img /ask /pass"
+        )
+
+    async def _export_markdown(self, raw_name: str) -> str:
+        """把当前窗口的对话写成 Markdown;返回文件路径,空串表示失败。"""
+        try:
+            msgs = self._store.list_messages(self._session_id)
+        except Exception:
+            return ""
+        name = re.sub(r'[\\/:*?"<>|]+', "-", raw_name) if raw_name else ""
+        if not name:
+            title = " ".join(
+                str(next((r["title"] for r in self._store.list_sessions_for_project() if r["id"] == self._session_id), "") or "").split()
+            )[:24] or self._session_id[:8]
+            name = f"lcode-{title}-{time.strftime('%m%d-%H%M%S')}"
+        if not name.endswith(".md"):
+            name += ".md"
+        dest = Path.cwd() / name
+        lines = [f"# Lcode 会话导出 · {self._session_id[:8]}", ""]
+        for msg in msgs:
+            meta = _msg_meta(msg.meta)
+            if msg.role == "user":
+                lines += ["## 您", "", msg.content, ""]
+            elif msg.role == "assistant":
+                if msg.thinking.strip():
+                    lines += ["<details><summary>思考</summary>", "", msg.thinking, "", "</details>", ""]
+                if msg.content.strip():
+                    lines += [msg.content, ""]
+                calls = meta.get("tool_calls") or []
+                for call in calls:
+                    fn = call.get("function") if isinstance(call.get("function"), dict) else {}
+                    args = parse_tool_arguments(str(fn.get("arguments") or "{}"))
+                    lines += [f"- 调用 `{tool_title(str(fn.get('name') or ''), args)}`"]
+                if calls:
+                    lines.append("")
+            elif msg.role == "tool":
+                first = " ".join(msg.content.split())[:200]
+                lines += [f"> 工具结果: {first}", ""]
+        try:
+            dest.write_text("\n".join(lines), encoding="utf-8")
+        except OSError:
+            return ""
+        return str(dest)
+
+    async def _attach_image(self, raw_path: str) -> None:
+        """/img:读图片转 base64,随下一条消息发出去;只存名字进磁盘。"""
+        if not raw_path:
+            await self._note("用法: /img <图片路径>，可连用多次附加多张。")
+            return
+        path = Path(raw_path)
+        if not path.is_absolute():
+            path = Path.cwd() / path
+        path = path.resolve()
+        suffix = path.suffix.lower()
+        if suffix not in _IMAGE_SUFFIXES or not path.is_file():
+            await self._note(f"不是支持的图片文件: {raw_path}")
+            return
+        try:
+            data = base64.b64encode(path.read_bytes()).decode("ascii")
+        except OSError as exc:
+            await self._note(f"读不出来: {exc}")
+            return
+        if not hasattr(self, "_pending_images"):
+            self._pending_images = []
+        self._pending_images.append((path.name, f"data:{_MIME[suffix]};base64,{data}"))
+        await self._note(
+            f"已附加 {path.name}（共 {len(self._pending_images)} 张），随下一条消息发送。"
+        )
 
     async def _note(self, text: str) -> None:
         chat = self.query_one(ChatLog)
@@ -2245,7 +2756,55 @@ class AgentApp(App):
                 self._hide_picker()
             if self._hist_open():
                 self._hide_hist()
+        if event.value.lstrip().startswith("/"):
+            try:
+                self._file_hints().hide()
+            except Exception:
+                pass
+        else:
+            self._refresh_file_hints(event.value)
         self._refresh_slash_hints(event.value)
+
+    def _file_hints(self) -> FileHints:
+        return self.query_one("#file-hints", FileHints)
+
+    def _file_hints_open(self) -> bool:
+        try:
+            return bool(self._file_hints().display)
+        except Exception:
+            return False
+
+    def _hide_file_hints(self) -> None:
+        try:
+            self._file_hints().hide()
+        except Exception:
+            pass
+
+    def _refresh_file_hints(self, typed: str) -> None:
+        try:
+            prefix, hits = _at_matches(typed)
+            if hits:
+                self._file_hints().set_items(prefix, hits)
+            else:
+                self._file_hints().hide()
+        except Exception:
+            pass
+
+    def _complete_at(self) -> None:
+        """Tab/回车选中 @补全,把选中的路径替换进输入框。"""
+        path = self._file_hints().current()
+        self._hide_file_hints()
+        if not path:
+            return
+        try:
+            field = self.query_one("#prompt", Input)
+        except Exception:
+            return
+        m = re.search(r"@([^\s@]*)$", field.value)
+        if not m:
+            return
+        field.value = field.value[: m.start()] + "@" + path + " "
+        field.cursor_position = len(field.value)
 
     def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
         if action == "slash_complete":
@@ -2320,6 +2879,9 @@ class AgentApp(App):
         if self._picker_open():
             self._picker().confirm()
             return
+        if self._file_hints_open():
+            self._complete_at()
+            return
         if not self._slash_open():
             return
         cmd = self._slash_menu().current_cmd()
@@ -2337,6 +2899,9 @@ class AgentApp(App):
         if self._picker_open():
             self._picker().move(1)
             return
+        if self._file_hints_open():
+            self._file_hints().move(1)
+            return
         if self._slash_open():
             self._slash_menu().move(1)
             return
@@ -2348,6 +2913,9 @@ class AgentApp(App):
             return
         if self._picker_open():
             self._picker().move(-1)
+            return
+        if self._file_hints_open():
+            self._file_hints().move(-1)
             return
         if self._slash_open():
             self._slash_menu().move(-1)
@@ -2371,6 +2939,9 @@ class AgentApp(App):
         if self._picker_open():
             self._hide_picker(focus_input=True)
             return
+        if self._file_hints_open() and not self._is_generating():
+            self._hide_file_hints()
+            return
         if self._slash_open() and not self._is_generating():
             self._hide_slash_hints()
             return
@@ -2379,6 +2950,11 @@ class AgentApp(App):
         if self._pending_prompt is None:
             self._hold_queue = True
         self.workers.cancel_group(self, "agent")
+        # 还在跑的终端命令一并杀掉,别让它挂在后台
+        try:
+            terminate_running_tools()
+        except Exception:
+            pass
         self._waiting = False
         self._stop_turn_timer()
         self._hide_run_status()
@@ -2416,29 +2992,18 @@ class AgentApp(App):
             self._busy = False
             raise
 
-    # 等待时轮换这两句;点点自己滚,颜色来回亮暗,做出微微发光
-    _WAIT_PHRASES = ("客官请稍等", "哎呀！马上就好", "这LLM太会偷懒了，稍等老板", "快马加鞭啊", "冲冲冲")
-    _WAIT_GLOW = (
-        "#7a6c08",
-        "#a8940a",
-        "#d4bc0c",
-        "#f5d90a",
-        "#ffe44d",
-        "#fff6b0",
-        "#ffe44d",
-        "#f5d90a",
-        "#d4bc0c",
-        "#a8940a",
-    )
+    # 等待动画收着做:两句朴素文案慢慢轮换,金色三档慢呼吸,点点保留
+    _WAIT_PHRASES = ("思考中", "跑着呢")
+    _WAIT_GLOW = ("#8a6a08", "#d4bc0c", "#f5d90a", "#d4bc0c")
     _SPIN = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 
     def _paint_wait(self, elapsed: float) -> Text:
-        """等待行:文字亮暗闪,点点 1~3 循环跳,后面跟秒数。"""
-        phrase = self._WAIT_PHRASES[int(elapsed // 2) % len(self._WAIT_PHRASES)]
+        """等待行:金色慢呼吸,点点 1~3 循环跳,后面跟秒数。"""
+        phrase = self._WAIT_PHRASES[int(elapsed // 6) % len(self._WAIT_PHRASES)]
         dots = "." * (1 + int(elapsed * 4) % 3)
-        glow = self._WAIT_GLOW[int(elapsed * 10) % len(self._WAIT_GLOW)]
+        glow = self._WAIT_GLOW[int(elapsed * 3) % len(self._WAIT_GLOW)]
         wait = Text()
-        wait.append("Lcode: ", style="bold magenta")
+        wait.append("▎Lcode ", style=f"bold {_GOLD}")
         wait.append(phrase, style=f"bold {glow}")
         wait.append(f"{dots:<3}", style=f"bold {glow}")
         wait.append(f"  {elapsed:.1f}s", style="dim")
@@ -2464,6 +3029,11 @@ class AgentApp(App):
         self._live_in = self._idle_occupancy() + _est_tokens(self._current_prompt)
         self._live_out = 0
         self._live_cache = 0
+        self._usage_in = 0
+        self._usage_out = 0
+        self._usage_cache = 0
+        self._retry_attempt = 0
+        self._retry_total = 0
         # run_agent 里会按整段请求(系统+工具+历史+工具结果)再校准 ↑
         self._refresh_footer_meta()
         self._set_run_status("wait")
@@ -2532,15 +3102,16 @@ class AgentApp(App):
             bar.hide()
             return
         elapsed = max(0.0, time.monotonic() - self._wait_t0)
-        spin = self._SPIN[int(elapsed * 10) % len(self._SPIN)]
-        glow = self._WAIT_GLOW[int(elapsed * 10) % len(self._WAIT_GLOW)]
+        # 金色慢呼吸;转圈只留给跑工具的状态,其他状态用静的 ◆
+        spin = self._SPIN[int(elapsed * 10) % len(self._SPIN)] if kind == "tool" else "◆"
+        glow = self._WAIT_GLOW[int(elapsed * 3) % len(self._WAIT_GLOW)]
         label = " ".join((self._status_label or "").split())
         if len(label) > 52:
             label = label[:51] + "…"
         line = Text(no_wrap=True, overflow="ellipsis")
         line.append(f"{spin}  ", style=f"bold {glow}")
         if kind == "wait":
-            phrase = self._WAIT_PHRASES[int(elapsed // 2) % len(self._WAIT_PHRASES)]
+            phrase = self._WAIT_PHRASES[int(elapsed // 6) % len(self._WAIT_PHRASES)]
             line.append(phrase, style=f"bold {glow}")
         elif kind == "think":
             line.append("思考中", style=f"bold {glow}")
@@ -2552,10 +3123,22 @@ class AgentApp(App):
         elif kind == "permit":
             line.append("等待允许  ", style=f"bold {glow}")
             line.append(label or "操作", style="bold cyan")
+        elif kind == "error":
+            # 请求失败重试:输入框上方红字显示错误信息和 重试 n/10
+            line.append("✗ ", style="bold #ff6a6a")
+            line.append(label or "请求失败", style="bold #ff6a6a")
         else:
             line.append(label or "进行中", style=f"bold {glow}")
-        line.append(f"  {elapsed:.1f}s", style="dim")
-        if kind == "permit":
+        if kind != "error":
+            line.append(f"  {elapsed:.1f}s", style="dim")
+        if kind == "error":
+            if self._retry_total:
+                line.append(
+                    f"    重试 {self._retry_attempt}/{self._retry_total}",
+                    style="bold #ff6a6a",
+                )
+            line.append("    Esc 打断", style="dim")
+        elif kind == "permit":
             line.append("    Y 允许  N 拒绝", style="dim")
         else:
             line.append("    Esc 打断", style="dim")
@@ -2599,7 +3182,8 @@ class AgentApp(App):
     def _sync_live_in(self, working: list[dict]) -> None:
         est = _messages_tokens(working) + _tools_tokens()
         if self._got_official:
-            self._live_in = max(self._live_in, est)
+            # 官方用量是每轮累加的,比"当前 working 整体估一遍"准;别再覆盖
+            self._live_in = max(self._live_in, self._usage_in)
         else:
             self._live_in = est
         self._refresh_footer_meta()
@@ -2608,30 +3192,45 @@ class AgentApp(App):
         model = str(CONFIG.get("model") or "")
         inp = self._in_tokens()
         out = self._out_tokens()
-        parts = []
-        if model:
-            parts.append(model)
-        parts.append(f"↑ {fmt_tok(inp)}")
         cache = self._cache_tokens()
-        # 没命中就不占位置,避免一排 cache 0;命中显示百分比而不是 token 数
+        bar = Text(no_wrap=True)
+        sep = Text("  ·  ", style="#4a4f58")
+
+        def part(text: str, style: str = "") -> None:
+            if bar.plain:
+                bar.append(sep)
+            bar.append(text, style=style or None)
+
+        if model:
+            part(model, f"bold {_GOLD}")
+        part(f"↑ {fmt_tok(inp)}")
+        # cache 百分比分色:命中高显绿(省钱),低命中暗灰
         pct = _cache_pct(cache, inp)
         if pct:
-            parts.append(f"cache {pct}%")
-        parts.append(f"↓ {fmt_tok(out)}")
-        parts.append(f"tot {fmt_tok(inp + out)}")
-        parts.append("pass" if getattr(self, "_perm_mode", "ask") == "pass" else "ask")
+            if pct >= 50:
+                part(f"cache {pct}%", "bold #3ecf8e")
+            elif pct < 20:
+                part(f"cache {pct}%", "#5a6068")
+            else:
+                part(f"cache {pct}%")
+        part(f"↓ {fmt_tok(out)}")
+        part(f"tot {fmt_tok(inp + out)}")
+        cost = _cost_usd(inp, out, cache)
+        if cost:
+            part("$" + f"{cost:.4f}".rstrip("0").rstrip("."), "#3ecf8e")
+        part("pass" if getattr(self, "_perm_mode", "ask") == "pass" else "ask", "dim")
         used = self._occupancy_tokens()
         window = int(getattr(self._store, "model_window", 0) or 0)
         if window:
-            parts.append(f"{fmt_tok(used)}/{fmt_tok(window)}")
-        self.query_one(AgentFooter).meta = "  ·  ".join(parts)
+            # 快到 auto-compact 阈值就提醒黄
+            occ_style = "bold #f5d90a" if used > window * 0.8 else ""
+            part(f"{fmt_tok(used)}/{fmt_tok(window)}", occ_style)
+        self.query_one(AgentFooter).meta = bar
 
     def _set_live_out(self, thinking: str, answer: str) -> None:
         est = _est_tokens(thinking) + _est_tokens(answer)
-        if self._got_official:
-            self._live_out = max(self._live_out, est)
-        else:
-            self._live_out = est
+        # 已到账的官方用量打底,流式估算盖在上面;下一轮 usage 到了再校准
+        self._live_out = max(self._usage_out, est)
         self._refresh_footer_meta()
 
     def _apply_usage(self, usage: object) -> None:
@@ -2667,12 +3266,13 @@ class AgentApp(App):
         if inp == 0 and out == 0:
             return
         self._got_official = True
-        if inp:
-            self._live_in = inp
-        if out:
-            self._live_out = max(out, self._live_out)
-        # 跟 _live_in 一样按轮覆盖,保证 cache 不会超过同一轮的 ↑
-        self._live_cache = max(0, min(cache, inp) if inp else cache)
+        # 官方用量按轮累加:一轮里跑多次工具,每轮结束都给一份 usage
+        self._usage_in += inp
+        self._usage_out += out
+        self._usage_cache += max(0, min(cache, inp) if inp else cache)
+        self._live_in = self._usage_in
+        self._live_out = self._usage_out
+        self._live_cache = self._usage_cache
         self._refresh_footer_meta()
 
     # @work 把方法放到后台跑,调模型这种慢请求不会冻住整个界面。
@@ -2696,6 +3296,33 @@ class AgentApp(App):
         history = await prepare_context(self._store, self._session_id)
         working: list[dict] = [{"role": "system", "content": _system_prompt()}]
         working.extend(history)
+        if self._pending_images:
+            # 图片只随这条消息进当前请求;磁盘存名字,限量内连 data 也存(回放可见)
+            self._store.merge_message_meta(
+                self._session_id,
+                user_id,
+                {"images": [name for name, _ in self._pending_images]},
+            )
+            persist = [
+                {"name": name, "data": url}
+                for name, url in self._pending_images
+            ]
+            if sum(len(p["data"]) for p in persist) <= _IMG_PERSIST_CAP:
+                self._store.merge_message_meta(
+                    self._session_id, user_id, {"images_data": persist}
+                )
+            for msg in reversed(working):
+                if msg.get("role") == "user":
+                    parts: list[dict] = []
+                    if msg.get("content"):
+                        parts.append({"type": "text", "text": str(msg["content"])})
+                    parts += [
+                        {"type": "image_url", "image_url": {"url": url}}
+                        for _, url in self._pending_images
+                    ]
+                    msg["content"] = parts
+                    break
+            self._pending_images = []
         tools = openai_tools()
         self._sync_live_in(working)
 
@@ -2703,69 +3330,104 @@ class AgentApp(App):
             for _round in range(16):
                 round_answer = ""
                 calls: list = []
-                async for kind, payload in ask_stream(working, tools=tools):
+                thinking_base = thinking
+                attempt = 0
+                while True:
+                    attempt += 1
+                    round_usage: list = []  # usage 先缓冲,整轮成功才入账,重试不重复计
                     try:
-                        if get_current_worker().is_cancelled:
-                            interrupted = True
+                        async for kind, payload in ask_stream(working, tools=tools):
+                            try:
+                                if get_current_worker().is_cancelled:
+                                    interrupted = True
+                                    break
+                            except Exception:
+                                pass
+                            if kind == "usage":
+                                round_usage.append(payload)
+                                continue
+                            if kind == "tool_calls":
+                                calls = list(payload or [])
+                                continue
+                            if kind == "tool_delta":
+                                if self._waiting:
+                                    self._waiting = False
+                                if looks_like_tool_args(round_answer):
+                                    round_answer = ""
+                                    answer = ""
+                                calls_delta = list(payload or [])
+                                self._set_run_status("tool", self._status_label_for_calls(calls_delta))
+                                if turn is not None:
+                                    elapsed = time.monotonic() - self._wait_t0
+                                    turn.show_stream(
+                                        thinking,
+                                        round_answer,
+                                        elapsed=elapsed,
+                                        out_tokens=_est_tokens(thinking),
+                                        in_tokens=self._live_in,
+                                        cache_tokens=self._live_cache,
+                                    )
+                                    await turn.sync_tools(calls_delta)
+                                    self._stick_bottom()
+                                await asyncio.sleep(0)
+                                continue
+                            if self._waiting:
+                                self._waiting = False
+                            if kind == "thinking":
+                                thinking += str(payload)
+                                if self._status_kind != "tool":
+                                    self._set_run_status("think")
+                            elif kind == "answer":
+                                round_answer += str(payload)
+                                if self._status_kind != "tool":
+                                    self._set_run_status("stream")
+                            else:
+                                continue
+                            answer = round_answer
+                            self._thinking_text = thinking
+                            self._answer_text = answer
+                            self._set_live_out(thinking, answer)
+                            if turn is not None:
+                                elapsed = time.monotonic() - self._wait_t0
+                                turn.show_stream(
+                                    thinking,
+                                    answer,
+                                    elapsed=elapsed,
+                                    out_tokens=_est_tokens(thinking),
+                                    in_tokens=self._live_in,
+                                    cache_tokens=self._live_cache,
+                                )
+                                self._stick_bottom()
+                            await asyncio.sleep(0)
+                        for _usage in round_usage:
+                            self._apply_usage(_usage)
+                        break
+                    except Exception as exc:
+                        if interrupted:
                             break
-                    except Exception:
-                        pass
-                    if kind == "usage":
-                        self._apply_usage(payload)
-                        continue
-                    if kind == "tool_calls":
-                        calls = list(payload or [])
-                        continue
-                    if kind == "tool_delta":
-                        if self._waiting:
-                            self._waiting = False
-                        if looks_like_tool_args(round_answer):
-                            round_answer = ""
-                            answer = ""
-                        calls_delta = list(payload or [])
-                        self._set_run_status("tool", self._status_label_for_calls(calls_delta))
+                        if attempt > _RETRY_TOTAL or run_id != self._run_id:
+                            raise
+                        # 半截内容回滚,重试从头生成本轮
+                        thinking = thinking_base
+                        round_answer = ""
+                        answer = ""
+                        self._thinking_text = thinking
+                        self._answer_text = ""
                         if turn is not None:
-                            elapsed = time.monotonic() - self._wait_t0
                             turn.show_stream(
                                 thinking,
-                                round_answer,
-                                elapsed=elapsed,
+                                "",
+                                elapsed=time.monotonic() - self._wait_t0,
                                 out_tokens=_est_tokens(thinking),
                                 in_tokens=self._live_in,
                                 cache_tokens=self._live_cache,
                             )
-                            await turn.sync_tools(calls_delta)
-                            self._stick_bottom()
-                        await asyncio.sleep(0)
-                        continue
-                    if self._waiting:
-                        self._waiting = False
-                    if kind == "thinking":
-                        thinking += str(payload)
-                        if self._status_kind != "tool":
-                            self._set_run_status("think")
-                    elif kind == "answer":
-                        round_answer += str(payload)
-                        if self._status_kind != "tool":
-                            self._set_run_status("stream")
-                    else:
-                        continue
-                    answer = round_answer
-                    self._thinking_text = thinking
-                    self._answer_text = answer
-                    self._set_live_out(thinking, answer)
-                    if turn is not None:
-                        elapsed = time.monotonic() - self._wait_t0
-                        turn.show_stream(
-                            thinking,
-                            answer,
-                            elapsed=elapsed,
-                            out_tokens=_est_tokens(thinking),
-                            in_tokens=self._live_in,
-                            cache_tokens=self._live_cache,
-                        )
-                        self._stick_bottom()
-                    await asyncio.sleep(0)
+                        self._retry_attempt = attempt
+                        self._retry_total = _RETRY_TOTAL
+                        self._set_run_status("error", str(exc))
+                        await asyncio.sleep(min(1.5 * attempt, 8.0))
+                        self._retry_attempt = 0
+                        self._retry_total = 0
                 if interrupted or run_id != self._run_id:
                     interrupted = True
                     break
@@ -2831,7 +3493,7 @@ class AgentApp(App):
                                 in_tokens=self._live_in,
                                 cache_tokens=self._live_cache,
                             )
-                        card = await turn.begin_tool(title, index=i)
+                        card = await turn.begin_tool(title, index=i, name=name)
                         self._stick_bottom()
                     allowed = True
                     if run_id == self._run_id:
@@ -2842,7 +3504,15 @@ class AgentApp(App):
                     if not allowed:
                         result = "用户拒绝了这次操作。"
                     else:
-                        result = await execute_tool_async(name, args)
+                        # 终端命令边跑边把输出刷进卡片
+                        on_output = None
+                        if card is not None and normalize_tool_name(name) in (
+                            "run_terminal_command",
+                        ):
+                            on_output = card.stream_output
+                        result = await execute_tool_async(
+                            name, args, on_output=on_output
+                        )
                     if card is not None:
                         card.finish(name, result)
                         self._stick_bottom()

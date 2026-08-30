@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import asyncio
 import difflib
+import shutil
+import sys
 import json
 import os
 import re
@@ -236,6 +238,25 @@ _SPECS: list[dict] = [
 
 
 _TODOS: list[dict] = []
+_todo_change_hook = None
+
+
+def set_todo_hook(fn) -> None:
+    """todo_write 变化后通知界面/存储。fn(todos: list[dict]) -> None。"""
+    global _todo_change_hook
+    _todo_change_hook = fn
+
+
+def set_todos(initial: list[dict]) -> None:
+    """启动时把落库的待办灌回内存。"""
+    global _TODOS
+    _TODOS = [t for t in (initial or []) if isinstance(t, dict)]
+    hook = _todo_change_hook
+    if hook is not None:
+        try:
+            hook(_TODOS)
+        except Exception:
+            pass
 
 
 def execute_tool(name: str, arguments: dict) -> str:
@@ -272,12 +293,14 @@ def execute_tool(name: str, arguments: dict) -> str:
         return f"工具失败: {exc}"
 
 
-async def execute_tool_async(name: str, arguments: dict) -> str:
+async def execute_tool_async(name: str, arguments: dict, on_output=None) -> str:
     key = (name or "").strip()
     if key == "web_search":
         return await _web_search(arguments or {})
     if key == "web_fetch":
         return await _web_fetch(arguments or {})
+    if key in ("run_terminal_command", "bash"):
+        return await _run_cmd_async(arguments or {}, on_output)
     # 终端、文件 IO 这些同步工具丢进线程池,别把 TUI 的事件循环冻住
     return await asyncio.to_thread(execute_tool, name, arguments or {})
 
@@ -860,6 +883,45 @@ def _list_dir(args: dict) -> str:
     return "\n".join(names) or "(空目录)"
 
 
+def _rg_path() -> str:
+    """本机装了 ripgrep 就用它;没有返回空串,走纯 Python 的慢路径。"""
+    return shutil.which("rg") or ""
+
+
+def _grep_rg(rg: str, pattern: str, root: Path, glob: str, ignore_case: bool, limit: int) -> str | None:
+    """ripgrep 搜索:自动尊重 .gitignore,跳过二进制,快一个数量级。
+    返回 None 表示 rg 失败(没装或报错),调用方回退到 _grep 慢路径。"""
+    argv = [rg, "--line-number", "--no-heading", "--color", "never"]
+    if ignore_case:
+        argv.append("-i")
+    if glob:
+        argv += ["--glob", glob]
+    argv += ["--", pattern, str(root)]
+    try:
+        proc = subprocess.run(
+            argv,
+            cwd=str(ROOT),
+            capture_output=True,
+            text=True,
+            timeout=30,
+            encoding="utf-8",
+            errors="replace",
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode not in (0, 1):
+        return None
+    if proc.returncode == 1 or not proc.stdout.strip():
+        return "无匹配"
+    # head_limit 和慢路径同义:总共最多 limit 行
+    out = "\n".join(proc.stdout.rstrip().splitlines()[: max(1, limit)])
+    # 绝对路径统一转成相对路径展示
+    rel_root = str(ROOT)
+    if out.startswith(rel_root):
+        out = out[len(rel_root) + 1:]
+    return _clip(out)
+
+
 def _grep(args: dict) -> str:
     pattern = str(args.get("pattern") or "")
     if not pattern:
@@ -872,6 +934,11 @@ def _grep(args: dict) -> str:
     root = _safe_path(str(args.get("path") or "."))
     glob = str(args.get("glob") or "")
     limit = int(args.get("head_limit") or 200)
+    rg = _rg_path()
+    if rg and not root.is_file():
+        hit = _grep_rg(rg, pattern, root, glob, bool(flags), limit)
+        if hit is not None:
+            return hit
     hits: list[str] = []
     files: list[Path] = []
     if root.is_file():
@@ -928,6 +995,87 @@ def _run_cmd(args: dict) -> str:
     return _clip(f"exit {code}\n{out}".rstrip() or f"exit {code}")
 
 
+_RUNNING_PROCS: set = set()
+
+
+def _kill_proc_sync(proc) -> None:
+    """杀终端子进程;Windows 用 taskkill 连子进程树一起,失败退回 kill()。"""
+    if sys.platform == "win32":
+        try:
+            subprocess.run(
+                ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                capture_output=True,
+                timeout=8,
+            )
+            return
+        except Exception:
+            pass
+    try:
+        proc.kill()
+    except ProcessLookupError:
+        pass
+
+
+async def _kill_proc(proc) -> None:
+    _kill_proc_sync(proc)
+    try:
+        await proc.wait()
+    except Exception:
+        pass
+
+
+def terminate_running_tools() -> None:
+    """打断时强杀还在跑的终端命令(连同子进程,尽力而为)。"""
+    for proc in list(_RUNNING_PROCS):
+        _RUNNING_PROCS.discard(proc)
+        _kill_proc_sync(proc)
+
+
+async def _run_cmd_async(args: dict, on_output=None) -> str:
+    """终端异步版:边跑边把输出推给界面;子进程起不来就退回同步线程池。"""
+    cmd = str(args.get("command") or "").strip()
+    if not cmd:
+        return "缺少 command"
+    cwd = args.get("working_directory") or args.get("cwd")
+    work = _safe_path(str(cwd)) if cwd else ROOT
+    timeout = int(args.get("timeout") or 120)
+    try:
+        proc = await asyncio.create_subprocess_shell(
+            cmd,
+            cwd=str(work),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT,
+        )
+    except (NotImplementedError, OSError):
+        return await asyncio.to_thread(_run_cmd, args)
+    _RUNNING_PROCS.add(proc)
+    lines: list[str] = []
+
+    async def _pump() -> None:
+        while True:
+            raw = await proc.stdout.readline()
+            if not raw:
+                break
+            text = raw.decode("utf-8", errors="replace").rstrip("\r\n")
+            lines.append(text)
+            if on_output is not None:
+                try:
+                    on_output("\n".join(lines[-300:]))
+                except Exception:
+                    pass
+
+    try:
+        await asyncio.wait_for(_pump(), timeout=timeout)
+    except asyncio.TimeoutError:
+        await _kill_proc(proc)
+        return _clip(f"超时 ({timeout}s)\n" + "\n".join(lines[-200:]))
+    finally:
+        _RUNNING_PROCS.discard(proc)
+    code = await proc.wait()
+    out = "\n".join(lines)
+    return _clip(f"exit {code}\n{out}".rstrip() or f"exit {code}")
+
+
 def _todo_write(args: dict) -> str:
     global _TODOS
     incoming = args.get("todos")
@@ -944,6 +1092,12 @@ def _todo_write(args: dict) -> str:
         prev.update({k: v for k, v in item.items() if v is not None})
         by_id[tid] = prev
     _TODOS = list(by_id.values())
+    hook = _todo_change_hook
+    if hook is not None:
+        try:
+            hook(_TODOS)
+        except Exception:
+            pass
     lines = []
     for t in _TODOS:
         lines.append(f"- [{t.get('status') or 'pending'}] {t.get('id')}: {t.get('content') or ''}")

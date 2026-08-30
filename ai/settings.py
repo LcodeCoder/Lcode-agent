@@ -129,3 +129,13 @@ def save_permission_mode(mode: str) -> str:
     runtime = get_runtime()
     runtime["permissionMode"] = mode
     return mode
+
+
+def save_project_config(fields: dict) -> dict:
+    """把少量字段(如 model)写回项目 config.json,并同步进运行时。"""
+    project = _read_json(PROJECT_CONFIG)
+    project.update(fields)
+    _write_json(PROJECT_CONFIG, project)
+    runtime = get_runtime()
+    runtime.update(fields)
+    return runtime

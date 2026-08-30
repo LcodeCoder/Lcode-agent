@@ -36,6 +36,26 @@ DEFAULT_INPUT_BUDGET = 128_000
 _model_limits_cache: dict | None = None
 
 
+def set_model(name: str) -> str:
+    """运行时切模型:改内存全局并写回 config.json,重启后仍生效。"""
+    global MODEL
+    name = str(name or "").strip()
+    if not name:
+        return MODEL
+    MODEL = name
+    from ai.settings import save_project_config
+
+    save_project_config({"model": name})
+    reset_model_limits()
+    return MODEL
+
+
+def reset_model_limits() -> None:
+    """切模型后把 /models 缓存清掉,下次重新拉窗口大小。"""
+    global _model_limits_cache
+    _model_limits_cache = None
+
+
 def headers() -> dict:
     return {
         "Authorization": f"Bearer {api_key()}",
@@ -54,6 +74,13 @@ def _positive_int(*values) -> int:
         if number > 0:
             return number
     return 0
+
+
+# 单次回答的输出上限和请求超时,可在 config.json 里用 maxTokens / timeoutSeconds 覆盖
+MAX_TOKENS = _positive_int(CONFIG.get("maxTokens"), CONFIG.get("max_tokens")) or 4096
+REQUEST_TIMEOUT = _positive_int(
+    CONFIG.get("timeoutSeconds"), CONFIG.get("timeout")
+) or 180
 
 
 def input_budget(context_length: int, max_output: int = 0) -> int:
@@ -283,6 +310,28 @@ def ensure_tool_outputs(messages: list[dict]) -> list[dict]:
     return out
 
 
+def _responses_parts(parts: object) -> object:
+    """responses 协议的 content 类型名和 completions 不同,逐个转换。"""
+    if not isinstance(parts, list):
+        return parts
+    out: list = []
+    for part in parts:
+        if not isinstance(part, dict):
+            out.append(part)
+            continue
+        typ = str(part.get("type") or "")
+        if typ == "text":
+            out.append({"type": "input_text", "text": str(part.get("text") or "")})
+        elif typ == "image_url":
+            url = part.get("image_url")
+            if isinstance(url, dict):
+                url = url.get("url")
+            out.append({"type": "input_image", "image_url": url})
+        else:
+            out.append(part)
+    return out
+
+
 def _responses_input(messages: list[dict]):
     """responses:每个 function_call 后面紧跟对应 output,否则会报 No tool output found。"""
     if (
@@ -290,7 +339,11 @@ def _responses_input(messages: list[dict]):
         and messages[0].get("role") == "user"
         and not messages[0].get("tool_calls")
     ):
-        return messages[0].get("content") or ""
+        content = messages[0].get("content")
+        if isinstance(content, list):
+            # 带图片的多模态消息:整个消息对象作为 input item
+            return [{"role": "user", "content": _responses_parts(content)}]
+        return content or ""
     outputs: dict[str, str] = {}
     for msg in messages:
         if not isinstance(msg, dict):
@@ -352,7 +405,7 @@ def _responses_input(messages: list[dict]):
         out.append(
             {
                 "role": msg.get("role") or "user",
-                "content": text or "",
+                "content": _responses_parts(text) if isinstance(text, list) else (text or ""),
             }
         )
     return out
@@ -506,7 +559,7 @@ async def stream_completions(
     payload = {
         "model": MODEL,
         "messages": ensure_tool_outputs(messages),
-        "max_tokens": 4096,
+        "max_tokens": MAX_TOKENS,
         "stream": True,
         "stream_options": {"include_usage": True},
     }
@@ -543,7 +596,7 @@ async def stream_responses(
     payload = {
         "model": MODEL,
         "input": _responses_input(ensure_tool_outputs(messages)),
-        "max_output_tokens": 4096,
+        "max_output_tokens": MAX_TOKENS,
         "stream": True,
     }
     if tools:
@@ -577,7 +630,7 @@ async def ask_stream(prompt: str | list[dict], tools: list[dict] | None = None):
         messages = list(prompt)
     if not messages:
         return
-    timeout = aiohttp.ClientTimeout(total=180)
+    timeout = aiohttp.ClientTimeout(total=REQUEST_TIMEOUT)
     async with aiohttp.ClientSession(timeout=timeout, headers=headers()) as session:
         if tools:
             if REQUEST_TYPE == "responses":
