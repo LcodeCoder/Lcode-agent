@@ -1,5 +1,8 @@
 # Lcode-agent
 
+[![PyPI](https://img.shields.io/pypi/v/lcode-agent)](https://pypi.org/project/lcode-agent/)
+[![Python](https://img.shields.io/pypi/pyversions/lcode-agent)](https://pypi.org/project/lcode-agent/)
+
 一个基于 [Textual](https://textual.textualize.io/) 的终端 TUI 编码 agent。打字进去，它读你的项目、改文件、跑命令、联网查资料，全程在终端里完成。
 
 ## 特性
@@ -14,11 +17,32 @@
 - **多模态**：`/img` 附加图片随消息发送
 - **数据安全**：改文件前自动快照，回退可还原；会话/检查点/快照全部落盘 SQLite
 
-## 运行
+## 安装
 
-需要 Python 3.14+ 和 [uv](https://docs.astral.sh/uv/)：
+需要 Python 3.14+。推荐用 [uv](https://docs.astral.sh/uv/) 或 pipx 装成全局命令：
 
 ```bash
+uv tool install lcode-agent
+# 或
+pipx install lcode-agent
+# 或
+pip install lcode-agent
+```
+
+装好后任意终端、任意目录输入：
+
+```bash
+lcode
+```
+
+首次启动会自动在 `~/.lcode/config.json` 生成完整配置模板，编辑它填上你的接口地址（`url`）和密钥（`apiKey`），保存后重启 `lcode` 即可使用。
+
+## 本地开发
+
+克隆仓库后：
+
+```bash
+uv sync
 uv run lcode
 ```
 
