@@ -3266,6 +3266,9 @@ class AgentApp(App):
             return
         if self._model_picker_open():
             self._model_picker().confirm()
+            return
+        if self._effort_picker_open():
+            self._effort_picker().confirm()
 
     def action_toggle_perm_mode(self) -> None:
         nxt = "pass" if self._perm_mode == "ask" else "ask"
@@ -3399,7 +3402,15 @@ class AgentApp(App):
             self._hide_model_picker()
             return
         if self._effort_picker_open() and not self._is_generating():
+            # Esc 跳过等级选择:刚选的模型仍然生效,等级保持原样
             self._hide_effort_picker()
+            pending = self._pending_model
+            self._pending_model = ""
+            if pending and pending != str(CONFIG.get("model") or ""):
+                self._switch_model(pending)
+                self.run_worker(
+                    self._note(f"已切到模型 {pending}（推理等级保持不变）。")
+                )
             return
         if self._file_hints_open() and not self._is_generating():
             self._hide_file_hints()
