@@ -6,3 +6,4 @@ __pycache__/
 secrets.json
 _tmp_*.py
 .idea/
+dist/
