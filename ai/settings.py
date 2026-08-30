@@ -1,34 +1,25 @@
-"""应用配置:项目 config.json 不放密钥。
+"""应用配置:统一放在 ~/.lcode/config.json,不放进仓库。
 
-密钥只来自环境变量 LCODE_API_KEY,或 ~/.lcode/secrets.json。
-若旧版 config.json 里还有 apiKey,启动时搬走并从项目文件删掉。
+用户只改一个文件:~/.lcode/config.json,里面可以有 url / model / apiKey /
+maxTokens / timeoutSeconds / pricing 等全部配置,dev 和打包后行为一致。
+项目里的 config.json 只是出厂默认值(不含密钥,进仓库)。
+apiKey 兜底顺序:环境变量 LCODE_API_KEY > 用户 config.json > 旧 secrets.json(自动迁入)。
 """
 
 from __future__ import annotations
 
 import json
 import os
-import sys
 from pathlib import Path
 
 HOME_DIR = Path.home() / ".lcode"
 SECRETS_PATH = HOME_DIR / "secrets.json"
 SETTINGS_PATH = HOME_DIR / "settings.json"
 PROJECT_CONFIG = Path(__file__).parent.parent / "config.json"
-# 打包成 exe 后,项目里的 config.json 是只读默认值;用户改动落到这里
+# 唯一的用户配置点:模型、密钥都改这里,dev/打包一致
 USER_CONFIG = HOME_DIR / "config.json"
 
 _runtime: dict | None = None
-
-
-def _is_frozen() -> bool:
-    """PyInstaller / cx_Freeze 打包后为 True。"""
-    return bool(getattr(sys, "frozen", False))
-
-
-def _writable_config_path() -> Path:
-    """模型这类用户改动写哪里:开发态写项目 config.json,打包态写 ~/.lcode。"""
-    return USER_CONFIG if _is_frozen() else PROJECT_CONFIG
 
 
 def _read_json(path: Path) -> dict:
@@ -98,27 +89,42 @@ def _migrate_key_from_git(secrets: dict) -> dict:
 
 
 def load_runtime() -> dict:
-    """合并项目配置 + 用户覆盖 + 本地密钥 + 权限设置。apiKey 只留在内存里。
+    """合并出厂默认 + 用户 config.json + 密钥 + 权限设置。apiKey 只留在内存里。
 
-    读取顺序:项目 config.json(默认值) ← ~/.lcode/config.json(打包后用户的改动覆盖)。
+    用户只改 ~/.lcode/config.json:url / model / apiKey / maxTokens 全在这一个
+    文件,dev 和打包后行为一致;项目里的 config.json 只是出厂默认值。
     """
     global _runtime
     project = _read_json(PROJECT_CONFIG)
-    user = _read_json(USER_CONFIG)
-    if user:
-        project = {**project, **user}
     secrets = _read_json(SECRETS_PATH)
-    settings = _read_json(SETTINGS_PATH)
     project, secrets, stripped = _migrate_key_from_project(project, secrets)
     if not str(os.environ.get("LCODE_API_KEY") or secrets.get("apiKey") or "").strip():
         secrets = _migrate_key_from_git(secrets)
     if stripped:
         _write_json(PROJECT_CONFIG, project)
-    key = str(os.environ.get("LCODE_API_KEY") or secrets.get("apiKey") or "").strip()
+    user = _read_json(USER_CONFIG)
+    merged = {**project, **user}
+    settings = _read_json(SETTINGS_PATH)
+
+    # 密钥:环境变量 > 用户 config.json > 旧 secrets.json;
+    # secrets 里还有 key 就迁进用户 config.json,以后只看这一个文件
+    key = str(
+        os.environ.get("LCODE_API_KEY")
+        or user.get("apiKey")
+        or secrets.get("apiKey")
+        or ""
+    ).strip()
+    if (
+        key
+        and not str(user.get("apiKey") or "").strip()
+        and not os.environ.get("LCODE_API_KEY")
+    ):
+        user["apiKey"] = key
+        _write_json(USER_CONFIG, user)
     mode = str(settings.get("permissionMode") or "ask").strip().lower()
     if mode not in ("ask", "pass"):
         mode = "ask"
-    out = dict(project)
+    out = dict(merged)
     out["apiKey"] = key
     out["permissionMode"] = mode
     _runtime = out
@@ -151,14 +157,13 @@ def save_permission_mode(mode: str) -> str:
 
 
 def save_project_config(fields: dict) -> dict:
-    """把少量字段(如 model)写回配置文件,并同步进运行时。
+    """把模型等用户配置写进 ~/.lcode/config.json,并同步进运行时。
 
-    开发态写项目 config.json;打包态写 ~/.lcode/config.json(exe 旁边未必可写)。
+    dev 和打包后都在这里改,用户始终只看这一个文件。
     """
-    target = _writable_config_path()
-    base = _read_json(target)
+    base = _read_json(USER_CONFIG)
     base.update(fields)
-    _write_json(target, base)
+    _write_json(USER_CONFIG, base)
     runtime = get_runtime()
     runtime.update(fields)
     return runtime

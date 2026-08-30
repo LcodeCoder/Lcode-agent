@@ -3,8 +3,9 @@
 运行方式:
     uv run python -m ai.openai_protocol
 
-读项目 config.json 里的 url / requestType / model。
-密钥只来自环境变量 LCODE_API_KEY 或 ~/.lcode/secrets.json。
+读项目 config.json 里的 url / requestType / model 当默认值,
+用户配置统一在 ~/.lcode/config.json(url/model/apiKey 都在这一个文件)。
+密钥只来自环境变量 LCODE_API_KEY 或 ~/.lcode/config.json 的 apiKey。
 
 TUI 用 ask_stream(messages):每来一块就 yield ("thinking", 文本)、("answer", 文本)
 或 ("usage", 用量 dict)。messages 是多轮 [{role, content}, ...]。
@@ -702,7 +703,7 @@ async def ask(prompt: str | list[dict]) -> str:
 
 async def main() -> None:
     if not BASE_URL or not api_key():
-        raise SystemExit("缺少 url,或未设置 LCODE_API_KEY / ~/.lcode/secrets.json")
+        raise SystemExit("缺少 url,或未在 ~/.lcode/config.json 配置 apiKey(或设 LCODE_API_KEY)")
 
     print("url   =", BASE_URL)
     print("协议  =", REQUEST_TYPE)
