@@ -1,9 +1,10 @@
-"""应用配置:统一放在 ~/.lcode/config.json,不放进仓库。
+"""应用配置:所有配置统一在 ~/.lcode/config.json,不放进仓库。
 
-用户只改一个文件:~/.lcode/config.json,里面可以有 url / model / apiKey /
-maxTokens / timeoutSeconds / pricing 等全部配置,dev 和打包后行为一致。
+用户只改这一个文件:url / model / models / apiKey / maxTokens / pricing /
+permissionMode 全在里面,dev 和打包后行为一致。缺的键启动时自动按出厂
+默认补全,打开文件就能看到所有可配置项。
 项目里的 config.json 只是出厂默认值(不含密钥,进仓库)。
-apiKey 兜底顺序:环境变量 LCODE_API_KEY > 用户 config.json > 旧 secrets.json(自动迁入)。
+旧的 secrets.json / settings.json 迁移完成后删除。
 """
 
 from __future__ import annotations
@@ -88,11 +89,33 @@ def _migrate_key_from_git(secrets: dict) -> dict:
     return secrets
 
 
+def _backfill_user_config(project: dict, user: dict) -> dict:
+    """用户 config.json 缺的键按出厂默认补全,让文件本身就是完整模板。
+
+    用户已设置过的键不动;写回成功返回补全后的 dict,失败返回原样。
+    """
+    filled = dict(user)
+    changed = False
+    for key, value in project.items():
+        if key == "apiKey":
+            continue
+        if key not in filled:
+            filled[key] = value
+            changed = True
+    if changed:
+        try:
+            _write_json(USER_CONFIG, filled)
+        except OSError:
+            return user
+    return filled
+
+
 def load_runtime() -> dict:
     """合并出厂默认 + 用户 config.json + 密钥 + 权限设置。apiKey 只留在内存里。
 
-    用户只改 ~/.lcode/config.json:url / model / apiKey / maxTokens 全在这一个
-    文件,dev 和打包后行为一致;项目里的 config.json 只是出厂默认值。
+    用户只改 ~/.lcode/config.json:url / model / models / apiKey / maxTokens /
+    permissionMode 全在这一个文件,缺的键自动补成完整模板,dev 和打包一致。
+    旧的 secrets.json / settings.json 迁移完成后删除。
     """
     global _runtime
     project = _read_json(PROJECT_CONFIG)
@@ -102,12 +125,11 @@ def load_runtime() -> dict:
         secrets = _migrate_key_from_git(secrets)
     if stripped:
         _write_json(PROJECT_CONFIG, project)
-    user = _read_json(USER_CONFIG)
+    user = _backfill_user_config(project, _read_json(USER_CONFIG))
     merged = {**project, **user}
-    settings = _read_json(SETTINGS_PATH)
 
     # 密钥:环境变量 > 用户 config.json > 旧 secrets.json;
-    # secrets 里还有 key 就迁进用户 config.json,以后只看这一个文件
+    # 用户 config 里确立了 key 之后,旧 secrets.json 使命完成,删掉
     key = str(
         os.environ.get("LCODE_API_KEY")
         or user.get("apiKey")
@@ -121,9 +143,27 @@ def load_runtime() -> dict:
     ):
         user["apiKey"] = key
         _write_json(USER_CONFIG, user)
-    mode = str(settings.get("permissionMode") or "ask").strip().lower()
+    if str(user.get("apiKey") or "").strip() and SECRETS_PATH.exists() and SECRETS_PATH != USER_CONFIG:
+        try:
+            SECRETS_PATH.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    # 权限模式:config.json 优先;但 settings.json 是旧位置,迁移期间旧值优先,
+    # 迁进 config 并删掉旧文件后就只剩一个来源
+    legacy_mode = str(_read_json(SETTINGS_PATH).get("permissionMode") or "").strip().lower()
+    mode = str(legacy_mode or user.get("permissionMode") or "ask").strip().lower()
     if mode not in ("ask", "pass"):
         mode = "ask"
+    if user.get("permissionMode") != mode:
+        user["permissionMode"] = mode
+        _write_json(USER_CONFIG, user)
+    if SETTINGS_PATH.exists() and SETTINGS_PATH != USER_CONFIG:
+        try:
+            SETTINGS_PATH.unlink(missing_ok=True)
+        except OSError:
+            pass
+
     out = dict(merged)
     out["apiKey"] = key
     out["permissionMode"] = mode
@@ -148,9 +188,7 @@ def get_permission_mode() -> str:
 
 def save_permission_mode(mode: str) -> str:
     mode = "pass" if str(mode).strip().lower() == "pass" else "ask"
-    settings = _read_json(SETTINGS_PATH)
-    settings["permissionMode"] = mode
-    _write_json(SETTINGS_PATH, settings)
+    save_project_config({"permissionMode": mode})
     runtime = get_runtime()
     runtime["permissionMode"] = mode
     return mode

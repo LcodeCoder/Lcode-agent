@@ -331,8 +331,16 @@ _LETTERS: dict[str, list[str]] = {
 }
 
 # 字母配色:L 黄色,CODE 灰色
-_YELLOW = "#f5d90a"
-_GREY = "#7a7f8a"
+# UI 暖色板:琥珀主色 + 暖灰辅助;绿红只做状态色,不再混青蓝
+_AMBER = "#d9a84e"
+_AMBER_DIM = "#a8843c"
+_WARM = "#8a8578"
+_WARM_HI = "#b5ae9d"
+_CREAM = "#f0e2c0"
+_OK = "#8fbf9f"
+_ERR = "#e08a8a"
+_YELLOW = _AMBER
+_GREY = _WARM
 
 # 灯笼:照参考图重画——圆顶红盖、椭圆鼓身、弧形红肋、底下一排流苏 + 黄色长尾。
 _RED = "#e33333"
@@ -482,7 +490,7 @@ def _lcode_mark(version: str, phrase: str = "") -> Table:
     phrase 是点击灯笼冒出来的彩蛋,追加在最后一行。
     """
     brand = Text()
-    brand.append("▎", style=f"bold {_GOLD}")
+    brand.append("▎", style=f"bold {_AMBER}")
     brand.append("Lcode agent", style="bold")
     brand.append(f"  v{version}", style="dim")
 
@@ -495,7 +503,7 @@ def _lcode_mark(version: str, phrase: str = "") -> Table:
     model_line.append("◆ ", style="dim")
     model_line.append("当前模型 ", style="dim")
     if model:
-        model_line.append(model, style=f"bold {_YELLOW}")
+        model_line.append(model, style=f"bold {_AMBER}")
     else:
         model_line.append("（未配置）", style="dim")
 
@@ -505,7 +513,7 @@ def _lcode_mark(version: str, phrase: str = "") -> Table:
 
     egg_line = Text()
     egg_line.append("◆ ", style=_RED)
-    egg_line.append("点一点灯笼，讨个好彩头", style=f"{_GOLD} italic")
+    egg_line.append("点一点灯笼，讨个好彩头", style=f"{_AMBER} italic")
 
     block = Table.grid(expand=False)
     block.add_row(brand)
@@ -516,7 +524,7 @@ def _lcode_mark(version: str, phrase: str = "") -> Table:
     block.add_row(help_line)
     block.add_row(egg_line)
     if phrase:
-        block.add_row(Text(f"❝ {phrase} ❞", style=f"bold {_GOLD}"))
+        block.add_row(Text(f"❝ {phrase} ❞", style=f"bold {_AMBER}"))
     return block
 
 
@@ -613,8 +621,7 @@ class UserTurn(Static):
 
     def __init__(self, prompt: str, **kwargs) -> None:
         body = Text()
-        body.append("▎", style="bold cyan")
-        body.append("您  ", style="bold cyan")
+        body.append("▎ ", style="bold #a8843c")
         body.append(prompt)
         super().__init__(body, **kwargs)
 
@@ -630,7 +637,7 @@ class AgentTurn(Widget):
         background: ansi_default;
         margin: 0 0 1 0;
     }
-    AgentTurn > #who, AgentTurn > #wait {
+    AgentTurn > #wait {
         width: 1fr;
         height: auto;
         background: ansi_default;
@@ -658,16 +665,16 @@ class AgentTurn(Widget):
         height: 1;
         background: ansi_default;
         padding: 0 1 0 0;
-        color: #d4bc0c;
+        color: #a8843c;
         text-style: bold;
     }
     AgentTurn CollapsibleTitle:hover {
         background: ansi_default;
-        color: #f5d90a;
+        color: #d9a84e;
     }
     AgentTurn CollapsibleTitle:focus {
         background: ansi_default;
-        color: #f5d90a;
+        color: #d9a84e;
         text-style: bold;
     }
     AgentTurn #thinking-body {
@@ -687,7 +694,7 @@ class AgentTurn(Widget):
         text-wrap: wrap;
         margin: 0;
         padding: 0 0 0 1;
-        border-left: tall #4a4f58;
+        border-left: tall #57534a;
     }
     AgentTurn #tool-log {
         width: 1fr;
@@ -715,26 +722,26 @@ class AgentTurn(Widget):
         height: 1;
         background: ansi_default;
         padding: 0 1 0 0;
-        color: #f5d90a;
+        color: #d9a84e;
         text-style: bold;
     }
     AgentTurn #tool-log Collapsible.tool-quiet CollapsibleTitle {
-        color: #7a7f8a;
+        color: #8a8578;
     }
     AgentTurn #tool-log Collapsible.tool-quiet CollapsibleTitle:hover,
     AgentTurn #tool-log Collapsible.tool-quiet CollapsibleTitle:focus {
-        color: #a8b0bc;
+        color: #c4bfb2;
     }
     AgentTurn #tool-log Collapsible.tool-ok CollapsibleTitle {
-        color: #3ecf8e;
+        color: #8fbf9f;
     }
     AgentTurn #tool-log Collapsible.tool-err CollapsibleTitle {
-        color: #ff6a6a;
+        color: #e08a8a;
     }
     AgentTurn #tool-log CollapsibleTitle:hover,
     AgentTurn #tool-log CollapsibleTitle:focus {
         background: ansi_default;
-        color: #7ee0ff;
+        color: #f0e2c0;
         text-style: bold;
     }
     AgentTurn #tool-log .tool-body {
@@ -748,7 +755,6 @@ class AgentTurn(Widget):
     """
 
     def compose(self) -> ComposeResult:
-        yield Static(Text("▎Lcode", style=f"bold {_GOLD}"), id="who")
         yield Static(id="wait")
         yield Collapsible(
             Static(id="thinking-body"),
@@ -768,7 +774,6 @@ class AgentTurn(Widget):
         self._title_out = 0
         self._title_cache = 0
         self._tool_list = []
-        self.query_one("#who").display = False
         self.query_one("#thinking").display = False
         self.query_one("#answer").display = False
 
@@ -809,7 +814,6 @@ class AgentTurn(Widget):
         self._flush_thinking()
 
     def show_wait(self, text: Text) -> None:
-        self.query_one("#who").display = False
         wait = self.query_one("#wait", Static)
         wait.display = True
         wait.update(text)
@@ -828,7 +832,6 @@ class AgentTurn(Widget):
         final: bool = False,
     ) -> None:
         self.query_one("#wait", Static).display = False
-        self.query_one("#who", Static).display = True
         box = self.query_one("#thinking", Collapsible)
         if thinking:
             box.display = True
@@ -866,7 +869,6 @@ class AgentTurn(Widget):
     def show_error(self, message: str) -> None:
         self.query_one("#wait", Static).display = False
         self.query_one("#thinking").display = False
-        self.query_one("#who", Static).display = True
         ans = self.query_one("#answer", Static)
         ans.display = True
         ans.update(Text(f"请求失败: {message}"))
@@ -874,7 +876,6 @@ class AgentTurn(Widget):
     def show_empty(self) -> None:
         self.query_one("#wait", Static).display = False
         self.query_one("#thinking").display = False
-        self.query_one("#who", Static).display = True
         ans = self.query_one("#answer", Static)
         ans.display = True
         ans.update(Text("(空回复)", style="dim"))
@@ -890,7 +891,6 @@ class AgentTurn(Widget):
     ) -> None:
         """Esc / Ctrl+C 打断后留下已到的字,并标明已打断。"""
         self.query_one("#wait", Static).display = False
-        self.query_one("#who", Static).display = True
         box = self.query_one("#thinking", Collapsible)
         if thinking:
             box.display = True
@@ -916,7 +916,6 @@ class AgentTurn(Widget):
     async def sync_tools(self, calls: list) -> None:
         """工具参数一边到一边画,写入/替换从半截 JSON 起就按真换行展示。"""
         self.query_one("#wait").display = False
-        self.query_one("#who").display = True
         log = self.query_one("#tool-log", Vertical)
         cards = getattr(self, "_tool_list", None)
         if cards is None:
@@ -942,7 +941,6 @@ class AgentTurn(Widget):
         self, title: str, index: int | None = None, name: str = ""
     ) -> "ToolCall":
         self.query_one("#wait").display = False
-        self.query_one("#who").display = True
         cards = getattr(self, "_tool_list", None)
         if cards is None:
             cards = []
@@ -957,8 +955,8 @@ class AgentTurn(Widget):
         return widget
 
 
-_DEL_STYLE = "bold #ff6a6a"
-_ADD_STYLE = "bold #3ecf8e"
+_DEL_STYLE = "bold #e08a8a"
+_ADD_STYLE = "bold #8fbf9f"
 
 
 def paint_tool_body(raw: str) -> Text:
@@ -1400,11 +1398,11 @@ class CommandHints(Vertical):
         for i, (cmd, help_text) in enumerate(self._items):
             line = Text()
             if i == self._index:
-                line.append("› ", style="bold yellow")
-                line.append(f"{cmd:<12}", style="bold yellow")
+                line.append("› ", style="bold #d9a84e")
+                line.append(f"{cmd:<12}", style="bold #d9a84e")
             else:
                 line.append("  ")
-                line.append(f"{cmd:<12}", style="bold cyan")
+                line.append(f"{cmd:<12}", style="bold #b5ae9d")
             line.append(help_text, style="dim")
             self.mount(Static(line))
 
@@ -1429,8 +1427,8 @@ class TodoPanel(Vertical):
     """todo_write 的可视面板:模型列待办,这里实时画出来;没待办就整块隐藏。"""
 
     _MARKS = (
-        ("completed", "✓", "bold #3ecf8e"),
-        ("in_progress", "→", "bold #f5d90a"),
+        ("completed", "✓", "bold #8fbf9f"),
+        ("in_progress", "→", "bold #d9a84e"),
         ("cancelled", "x", "dim strike"),
         ("pending", "·", "dim"),
     )
@@ -1532,11 +1530,11 @@ class FileHints(Vertical):
         for i, path in enumerate(self._items):
             line = Text()
             if i == self._index:
-                line.append("› ", style="bold yellow")
-                line.append(path, style="bold yellow")
+                line.append("› ", style="bold #d9a84e")
+                line.append(path, style="bold #d9a84e")
             else:
                 line.append("  ")
-                line.append(path, style="cyan")
+                line.append(path, style="#b5ae9d")
             self.mount(Static(line))
 
 
@@ -1583,18 +1581,18 @@ class ModelPicker(Vertical):
         border: none;
     }
     ModelPicker OptionList > .option-list--option-highlighted {
-        color: #f5d90a;
+        color: #d9a84e;
         background: ansi_default;
         text-style: bold;
     }
     ModelPicker OptionList:focus > .option-list--option-highlighted {
-        color: #f5d90a;
+        color: #d9a84e;
         background: ansi_default;
         text-style: bold;
     }
     ModelPicker OptionList > .option-list--option-hover {
         background: ansi_default;
-        color: #fff6b0;
+        color: #f0e2c0;
     }
     """
 
@@ -1604,7 +1602,7 @@ class ModelPicker(Vertical):
 
     def compose(self) -> ComposeResult:
         yield Static(
-            Text.from_markup(f"[bold {_GOLD}]▎[/]选择模型    ↑↓ 移动  回车切换  Esc取消"),
+            Text.from_markup(f"[bold {_AMBER}]▎[/]选择模型    ↑↓ 移动  回车切换  Esc取消"),
             id="model-head",
         )
         yield OptionList(id="model-list", compact=True)
@@ -1618,11 +1616,11 @@ class ModelPicker(Vertical):
         for m in self._models:
             label = Text()
             if m == current:
-                label.append("● ", style=f"bold {_GOLD}")
-                label.append(m, style=f"bold {_GOLD}")
+                label.append("● ", style=f"bold {_AMBER}")
+                label.append(m, style=f"bold {_AMBER}")
             else:
                 label.append("  ")
-                label.append(m, style="cyan")
+                label.append(m, style="#b5ae9d")
             options.append(Option(label, id=m))
         listing = self._listing()
         if options:
@@ -1724,18 +1722,18 @@ class EffortPicker(Vertical):
         border: none;
     }
     EffortPicker OptionList > .option-list--option-highlighted {
-        color: #f5d90a;
+        color: #d9a84e;
         background: ansi_default;
         text-style: bold;
     }
     EffortPicker OptionList:focus > .option-list--option-highlighted {
-        color: #f5d90a;
+        color: #d9a84e;
         background: ansi_default;
         text-style: bold;
     }
     EffortPicker OptionList > .option-list--option-hover {
         background: ansi_default;
-        color: #fff6b0;
+        color: #f0e2c0;
     }
     """
 
@@ -1760,8 +1758,8 @@ class EffortPicker(Vertical):
         """levels 是 /models 元数据里拿到的支持等级;空则用标准四档兜底。"""
         head = self.query_one("#effort-head", Static)
         line = Text()
-        line.append("▎", style=f"bold {_GOLD}")
-        line.append(f"{model_id} ", style=f"bold {_GOLD}")
+        line.append("▎", style=f"bold {_AMBER}")
+        line.append(f"{model_id} ", style=f"bold {_AMBER}")
         if levels:
             line.append("支持的推理等级（来自 /models）    ", style="dim")
         elif detected:
@@ -1779,11 +1777,11 @@ class EffortPicker(Vertical):
             label = Text()
             chosen = value == current
             if chosen:
-                label.append("● ", style=f"bold {_GOLD}")
-                label.append(f"{name:<8}", style=f"bold {_GOLD}")
+                label.append("● ", style=f"bold {_AMBER}")
+                label.append(f"{name:<8}", style=f"bold {_AMBER}")
             else:
                 label.append("  ")
-                label.append(f"{name:<8}", style="cyan")
+                label.append(f"{name:<8}", style="#b5ae9d")
             label.append(_EFFORT_DESC.get(value, ""), style="dim")
             options.append(Option(label, id=name))
             if chosen:
@@ -1863,24 +1861,24 @@ class SessionPicker(Vertical):
         border: none;
     }
     SessionPicker OptionList > .option-list--option-highlighted {
-        color: #f5d90a;
+        color: #d9a84e;
         background: ansi_default;
         text-style: bold;
     }
     SessionPicker OptionList:focus > .option-list--option-highlighted {
-        color: #f5d90a;
+        color: #d9a84e;
         background: ansi_default;
         text-style: bold;
     }
     SessionPicker OptionList > .option-list--option-hover {
         background: ansi_default;
-        color: #fff6b0;
+        color: #f0e2c0;
     }
     """
 
     def compose(self) -> ComposeResult:
         yield Static(
-            Text.from_markup(f"[bold {_GOLD}]▎[/]选择窗口    ↑↓ 移动  回车打开  Esc取消"),
+            Text.from_markup(f"[bold {_AMBER}]▎[/]选择窗口    ↑↓ 移动  回车打开  Esc取消"),
             id="win-head",
         )
         yield OptionList(id="win-list", compact=True)
@@ -1986,18 +1984,18 @@ class HistoryPicker(Vertical):
         border: none;
     }
     HistoryPicker OptionList > .option-list--option-highlighted {
-        color: #f5d90a;
+        color: #d9a84e;
         background: ansi_default;
         text-style: bold;
     }
     HistoryPicker OptionList:focus > .option-list--option-highlighted {
-        color: #f5d90a;
+        color: #d9a84e;
         background: ansi_default;
         text-style: bold;
     }
     HistoryPicker OptionList > .option-list--option-hover {
         background: ansi_default;
-        color: #fff6b0;
+        color: #f0e2c0;
     }
     """
 
@@ -2009,7 +2007,7 @@ class HistoryPicker(Vertical):
 
     def compose(self) -> ComposeResult:
         yield Static(
-            Text.from_markup(f"[bold {_GOLD}]▎[/]选择回退点    ↑↓ 移动  回车  Esc取消"),
+            Text.from_markup(f"[bold {_AMBER}]▎[/]选择回退点    ↑↓ 移动  回车  Esc取消"),
             id="hist-head",
         )
         yield OptionList(id="hist-list", compact=True)
@@ -2132,13 +2130,13 @@ class PermitScreen(ModalScreen[bool]):
         max-width: 90%;
         height: auto;
         background: ansi_default;
-        border: round #f5d90a;
+        border: round #d9a84e;
         padding: 1 2;
     }
     PermitScreen #permit-title {
         width: 1fr;
         height: auto;
-        color: #f5d90a;
+        color: #d9a84e;
         text-style: bold;
         background: ansi_default;
     }
@@ -3475,7 +3473,7 @@ class AgentApp(App):
             await chat.mount(turn)
             self._active_turn = turn
             self._start_turn()
-            self._stick_bottom()
+            self._stick_bottom(force=True)  # 用户自己发的消息,必须看到
             self.run_agent(prompt)
         except Exception:
             self._busy = False
@@ -3483,7 +3481,7 @@ class AgentApp(App):
 
     # 等待动画收着做:两句朴素文案慢慢轮换,金色三档慢呼吸,点点保留
     _WAIT_PHRASES = ("思考中", "跑着呢")
-    _WAIT_GLOW = ("#8a6a08", "#d4bc0c", "#f5d90a", "#d4bc0c")
+    _WAIT_GLOW = ("#7a6238", "#b08d4a", "#d9a84e", "#b08d4a")
     _SPIN = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 
     def _paint_wait(self, elapsed: float) -> Text:
@@ -3492,7 +3490,7 @@ class AgentApp(App):
         dots = "." * (1 + int(elapsed * 4) % 3)
         glow = self._WAIT_GLOW[int(elapsed * 3) % len(self._WAIT_GLOW)]
         wait = Text()
-        wait.append("▎Lcode ", style=f"bold {_GOLD}")
+        wait.append("▎ ", style=f"bold {_AMBER}")
         wait.append(phrase, style=f"bold {glow}")
         wait.append(f"{dots:<3}", style=f"bold {glow}")
         wait.append(f"  {elapsed:.1f}s", style="dim")
@@ -3608,10 +3606,10 @@ class AgentApp(App):
             line.append("回复中", style=f"bold {glow}")
         elif kind == "tool":
             line.append("运行  ", style=f"bold {glow}")
-            line.append(label or "工具", style="bold cyan")
+            line.append(label or "工具", style="bold #b5ae9d")
         elif kind == "permit":
             line.append("等待允许  ", style=f"bold {glow}")
-            line.append(label or "操作", style="bold cyan")
+            line.append(label or "操作", style="bold #b5ae9d")
         elif kind == "error":
             # 请求失败重试:输入框上方红字显示错误信息和 重试 n/10
             line.append("✗ ", style="bold #ff6a6a")
@@ -3633,8 +3631,15 @@ class AgentApp(App):
             line.append("    Esc 打断", style="dim")
         bar.show_line(line)
 
-    def _stick_bottom(self) -> None:
-        self.query_one(ChatLog).scroll_end(animate=False)
+    def _stick_bottom(self, force: bool = False) -> None:
+        """吸底;但用户往上翻了历史就别拽,滚回底部附近才恢复自动跟随。"""
+        try:
+            chat = self.query_one(ChatLog)
+        except Exception:
+            return
+        if not force and chat.max_scroll_y - chat.scroll_y > 3:
+            return
+        chat.scroll_end(animate=False)
 
     def _fmt_tok(self, n: int) -> str:
         return fmt_tok(n)
@@ -3683,7 +3688,7 @@ class AgentApp(App):
         out = self._out_tokens()
         cache = self._cache_tokens()
         bar = Text(no_wrap=True)
-        sep = Text("  ·  ", style="#4a4f58")
+        sep = Text("  ·  ", style="#57534a")
 
         def part(text: str, style: str = "") -> None:
             if bar.plain:
@@ -3691,7 +3696,7 @@ class AgentApp(App):
             bar.append(text, style=style or None)
 
         if model:
-            part(model, f"bold {_GOLD}")
+            part(model, f"bold {_AMBER}")
         effort = self._current_effort()
         if effort:
             part(f"reason {effort}", f"bold {_YELLOW}")
@@ -3700,9 +3705,9 @@ class AgentApp(App):
         pct = _cache_pct(cache, inp)
         if pct:
             if pct >= 50:
-                part(f"cache {pct}%", "bold #3ecf8e")
+                part(f"cache {pct}%", "bold #8fbf9f")
             elif pct < 20:
-                part(f"cache {pct}%", "#5a6068")
+                part(f"cache {pct}%", "#6e6a5e")
             else:
                 part(f"cache {pct}%")
         part(f"↓ {fmt_tok(out)}")
@@ -3715,7 +3720,7 @@ class AgentApp(App):
         window = int(getattr(self._store, "model_window", 0) or 0)
         if window:
             # 快到 auto-compact 阈值就提醒黄
-            occ_style = "bold #f5d90a" if used > window * 0.8 else ""
+            occ_style = "bold #d9a84e" if used > window * 0.8 else ""
             part(f"{fmt_tok(used)}/{fmt_tok(window)}", occ_style)
         self.query_one(AgentFooter).meta = bar
 
